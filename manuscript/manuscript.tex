@@ -1,0 +1,1209 @@
+\documentclass{article}
+
+
+% if you need to pass options to natbib, use, e.g.:
+     \PassOptionsToPackage{numbers, compress}{natbib}
+% before loading neurips_2026
+
+
+% ready for submission
+\usepackage[main]{neurips_2026}
+
+
+% to compile a preprint version, e.g., for submission to arXiv, add add the
+% [preprint] option:
+%     \usepackage[preprint]{neurips_2026}
+
+
+% to compile a camera-ready version, add the [final] option, e.g.:
+%     \usepackage[main, final]{neurips_2026}
+
+
+% to avoid loading the natbib package, add option nonatbib:
+%    \usepackage[nonatbib]{neurips_2026}
+
+
+\usepackage[utf8]{inputenc} % allow utf-8 input
+\usepackage[T1]{fontenc}    % use 8-bit T1 fonts
+\usepackage[hypertexnames=false]{hyperref}       % hyperlinks; hypertexnames=false avoids lineno+hyperref destination collisions
+\usepackage{url}            % simple URL typesetting
+\usepackage{booktabs}       % professional-quality tables
+\usepackage{amsfonts}       % blackboard math symbols
+\usepackage{amsmath}        % math environments
+\usepackage{amssymb}        % \gtrsim and other math symbols
+\usepackage{mathtools}      % \coloneqq and other math tools
+\usepackage{nicefrac}       % compact symbols for 1/2, etc.
+\usepackage{microtype}      % microtypography
+\usepackage{xcolor}         % colors
+\usepackage{soul}           % highlighting
+\usepackage{algorithm}      % algorithm environment
+\usepackage{algorithmic}    % algorithmic pseudocode
+\usepackage{graphicx}       % include graphics
+
+\title{Resource Rational Planning given Misspecified World Models}
+
+% The \author macro works with any number of authors. There are two commands
+% used to separate the names and addresses of multiple authors: \And and \AND.
+%
+% Using \And between authors leaves it to LaTeX to determine where to break the
+% lines. Using \AND forces a line break at that point. So, if LaTeX puts 3 of 4
+% authors names on the first line, and the last on the second line, try using
+% \AND instead of \And before the third author name.
+
+
+\author{%
+  [Author list] \\
+  % Department of Computer Science\\
+  % University Name\\
+  % City, State ZIP \\
+  % \texttt{email@university.edu} \\
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+    Modern AI systems rely on world models to guide their actions, but the accuracy of these models is always limited. Inference-time rollout mitigates this by frequently replanning, but this strategy is inefficient and, as we show, can also amplify model error. We explore this problem theoretically and empirically. In simplified settings, we derive closed-form expressions for the impact of replanning frequency and simulation horizon on an agent's ability to act adaptively and efficiently given a misspecified model. Our results show that the stabilizing region of controller parameter space shrinks with increasing model misspecification. This allows us to derive an adaptive algorithm that adjusts planning strategy according to model quality and cost requirements. Simulating canonical control algorithms, we verify that our predictions generalize to nonlinear (Cartpole), contact-rich (Walker), and high-dimensional (Humanoid balancing) tasks. Empirically, the stabilizing region shrinks and our adaptive algorithm maintains task performance while minimizing computational cost, despite model mismatch. As such, our results provide a principled basis for planning when models are imperfect and resources are limited.
+\end{abstract}
+
+\section{Introduction}
+
+From classical feedback control to modern world-model learners, every action-selection method carries a model of the world \cite{hafner2023dreamerv3, lecun2022path, ha2018recurrent}. This model is either implicit in a value function or reactive policy \cite{richens2025general}, or explicit in model-based RL \cite{sutton1991dyna, schrittwieser2020muzero} and predictive control \cite{bertsekas2024mpc, howell2022predictive}. Explicit models serve two purposes: they accelerate policy learning, and they support planning at inference via rollouts. Yet in most real-world environments, this model is necessarily wrong: stochasticity, latent state, and distribution shift between training and deployment guarantee a gap between the agent's model and the world it acts in. Strong learners overfit to their training distribution \cite{cobbe2019quantifying}: their policies and value functions encode a world that is no longer valid.
+
+The standard recourse is to plan at inference. Model predictive control (MPC) rolls out candidate trajectories of fixed length under the current model, optimizes an action sequence, executes the first several steps, then resamples the state and replans. Model-based RL with test-time rollouts \cite{schrittwieser2020muzero, hansen2024tdmpc2} runs the same loop from a different research tradition; both instantiate the same dynamic-programming primitive \cite{bertsekas2024mpc, recht2019tour}. However, real controllers operate under hard compute budgets, and the planning horizon and replanning interval are not free hyperparameters: longer horizons accumulate model error along the rollout, while shorter intervals multiply optimization cost.
+
+Prior work has examined each parameter in isolation. Robust MPC bounds worst-case error \cite{mayne2005robust, langson2004robust} and adaptive MPC refines the model online \cite{aswani2013provably, hewing2020learning}, both with horizon and interval held fixed; classical MPC stability theory characterizes when a fixed horizon stabilizes the closed loop \cite{mayne2000constrained}; finite optimal horizons under model error have been studied in RL \cite{jiang2015, janner2019} and cognitive science \cite{keramati2016, daw2005}; and event-triggered MPC derives replanning intervals from Lyapunov decrease \cite{brunner2016, liu2018, sun2019}. How planning depth and replanning frequency jointly depend on parametric model misspecification (misspecification henceforth for brevity), and how that dependence governs online adaptation, remains an open question.
+
+Here, we treat the planning horizon $\ell$ and replanning interval $\tau$ as coordinates of a viable region under misspecification, bounded by a finite optimal horizon $\ell^*$ and a maximum replanning interval $\tau_{\max}$, both tightening as mismatch grows. Building on Bertsekas's Newton-step view of MPC \cite{bertsekas2024mpc}, we show that world-model error compounds with each lookahead step. Past $\ell^*$, more rollout only commits the controller more confidently to the wrong future. Terminal-cost error, by contrast, decays with each iteration, placing the two error sources on opposite sides of a hierarchy. The same analysis yields an observable signal, prediction-error recurrence, that an agent can use to gauge mismatch online. Specifically, we:
+
+\begin{itemize}
+    \item Derive closed-form expressions for the optimal horizon $\ell^*$, the maximum replanning interval $\tau_{\max}$, and the prediction-error recurrence in the scalar linear-quadratic setting, characterizing their dependence on autonomous dynamics, effector input, and terminal-value approximation (Section~\ref{sec:theory}).
+    \item Validate these predictions on cartpole (pole-length mismatch), walker (torso-mass mismatch), and humanoid balance (gravity mismatch), showing graceful degradation under parametric misspecification and that the viable $(\ell, \tau)$ region compresses with mismatch severity (Section~\ref{sec:empirical}).
+    \item Turn the prediction-error recurrence into a joint adaptive controller that tunes horizon and replanning interval online via additive-increase, multiplicative-decrease updates, recovers from mid-episode dynamics perturbations without any model update, and matches always-replan performance at a fraction of the replan budget (Section~\ref{sec:adaptive}).
+\end{itemize}
+
+\section{Preliminaries}
+\label{sec:preliminaries}
+
+Here, we briefly review some key results of control theory that we take as starting points for our work. We refer the reader to \cite{bertsekas2024mpc, bertsekas2012dynamic} for a more complete treatment.
+
+\paragraph{Problem formulation.} We consider the standard discrete time control setting with state $x_t \in \mathbb{R}^n$, action $u_t \in \mathbb{R}^m$, true dynamics $x_{t+1} = f(x_t, u_t)$, and stage cost $g(x_t, u_t)$. Our theoretical results make use of the scalar, linear-quadratic special case, in which $f(x,u) = ax + bu$ and $g(x,u) = qx^2+ru^2$, for analytic tractability. Linear feedback control $u=Lx$ is then optimal, and the cost-to-go function is quadratic $V(x) = K^*x^2$. In this setting, the optimal feedback control can be derived in closed form \cite{bertsekas2012dynamic}.
+
+\paragraph{Bellman and Riccati Equations.} Discrete time linear quadratic problems are a simplified Markov decision processes (MDPs) with linear dynamics and quadratic reward \cite{sutton2018reinforcement}, and can therefore be solved using dynamic programming \cite{anderson2007optimal}. The Bellman equation, a self-consistency equation relating the value function for a problem to itself, manifests in the scalar LQ case as the Riccati equation $F(K) = K$, with Riccati operator \cite{bertsekas2024mpc}:   
+\begin{equation}
+F(K) := \frac{a^2 r K}{r + b^2 K} + q,
+\label{eq:riccati}
+\end{equation}
+Given $a$ and $b$, solving this solves the control problem, since $K$ determines the value function.
+\paragraph{Model predictive control.} Model predictive controllers simulate state-action trajectories by iteratively applying a dynamics model $\hat f(x,u)$ to $\ell$ sequentially generated candidate actions, choosing the first $\tau$ actions from the lowest-cost trajectory out of $N$ such simulations, and repeating. This method requires the use of an approximate terminal cost $\tilde{K}$, often set to zero, which estimates the cost-to-go from the terminal, $\ell$ step into the future, simulated state \cite{bertsekas2024mpc}. The parameters $\ell$, $N$, and $\tau$ are referred to as the (planning) horizon, width, and interval. In the LQ setting, the world model is linear, $\hat{f}(x,u) = \hat{a}x + \hat{b}u$, where $\hat{a}$ and $\hat{b}$ represent the agent's beliefs about the autonomous dynamics and efficacy (which may or may not be accurate) and the terminal cost is approximated $\hat{V}(x)=\tilde{K}x^2$.
+
+\paragraph{Newton's Method and MPC.} Previous work \cite{bertsekas2024mpc} shows that $\ell$-step lookahead with a terminal cost approximation $\tilde{K}$ is equivalent to a structured sequence of value function improvements. Specifically, an MPC controller's realized policy is equivalent to one which would be obtained by performing greedy one-step look-ahead on a surrogate approximate cost-to-go $H$. The surrogate $H$ is the cost-to-go which would be obtained by applying $\ell-1$ steps of value iteration to $\tilde K$, followed by one Newton step on the Bellman equation $K=F(K)$. This result allows us to precisely analyze the impact of changing rollout lengths $\ell$ when models are misspecified, a setting previously left unaddressed.
+
+\paragraph{Closed-loop LQ Eigenvalue.} Our work relies on the standard result \cite{bertsekas2012dynamic} that, given linear dynamics and a linear controller $u = Lx$, the closed-loop (post-control) eigenvalue of the system dynamics is $\lambda = a + bL$. We use this, given model misspecification, as the common pathway to derivations of controller stability, $(\ell,\tau)$ optimality, and adaptation results.
+
+\paragraph{Open-loop Eigenvalue.} Replanning action sequences at intervals $\tau$ introduces error during open-loop action execution whenever the controller's model $\hat{f}$ doesn't fully predict system dynamics. In the scalar LQ setting, relative error over a rollout $e_{\tau}$ is then characterized by a geometric sum $S_{\tau}$.
+\begin{align}
+    \frac{e_\tau}{x_k} = \delta \cdot S_\tau
+\end{align}
+\begin{align}
+    S_\tau = \frac{a^\tau - \hat{\lambda}^\tau}{a - \hat{\lambda}}.
+\end{align}
+This relative error defines one of the key observables which we use to define adaptation, and the mismatch-induced geometric sum enters the closed-loop eigenvalue for the controlled system.  See Appendix~\ref{app:theory} for derivations.
+
+\paragraph{Coarse-grained Closed-loop Eigenvalue.} Following an open-loop control plan with re-planning at interval $\tau$ transforms the LQ problem into a coarse-grained (self-similar) problem. Specifically, re-analyzing the problem at $\tau$ intervals, the control law remains linear ($\tilde{L}$) and the cost quadratic ($V(x) = G_{\tau}x^2$). The new LQ problem then admits a coarsened closed-loop eigenvalue $A_{\tau}$ based on the controller's predicted closed-loop eigenvalue $\hat{\lambda}$, and is described by a Riccati operator $F_\tau$.
+\begin{align}
+    \hat{\lambda} = \hat{a} + \hat{b}\tilde{L},
+    \hspace{2em}
+    A_\tau = a^\tau + b\tilde{L} S_{\tau},
+    \hspace{2em}
+    F_\tau(\tilde{K}) = \frac{G_\tau(\tilde{K})}{1 - A_\tau(\tilde{K})^2}.
+\end{align}
+These equations establish the joint applicability of $\tau$-interval and $\ell$-horizon analyses, under a controller specification $(\hat{a},\hat{b},\tilde{K})$, and permit us to analyze the impacts of mismatch. See Supplement~\ref{app:theory} for derivations.
+
+\section{Theoretical results}
+\label{sec:theory}
+
+The open-loop error estimates, the characterization of rollout steps as value iterations, and the closed-loop eigenvalues defined above allow us to characterize the impact of model mismatch and perform a sensitivity analysis showing the impacts of marginal $\ell$ and $\tau$ increments. Based on this information, we can then apply an adaptive algorithm to the problem of relaxing these parameters while preserving any specified stability margin.
+
+\paragraph{Misspecified Control Law and Full Joint Eigenvalue.} Since $\ell-1$ rollout steps are equivalent to value iterations\cite{bertsekas2024mpc}, the cost-to-go approximation based on a misspecified model is a "wrong-Riccati" ($\hat{F}$) iterate of the initial approximation ($\tilde{K}$). This yields a misspecified control law ($\hat{L}$), entering into a closed-loop eigenvalue analogous to that described above (where $\hat{L}$ and $\hat{\lambda}$ now depend on $\ell$ see Appendix~\ref{app:theory} for the underlying derivation):
+\begin{align}
+    \hat{L} = -\frac{\hat{a}\hat{b}\,\hat{F}^{\ell-1}(\tilde{K})}{r + \hat{b}^2\,\hat{F}^{\ell-1}(\tilde{K})},
+    \hspace{2em}
+    A_\tau = a^\tau + b\,\hat{L} S_{\tau}.
+\end{align}
+The eigenvalue $A_{\tau}$, parameterized by all MPC design choices, $(\hat a, \hat b, \tilde K, \ell, \tau)$, can thus be considered analytically, as can the effective control law's dependence on rollout length and forward model.
+
+\paragraph{Horizon Perturbation Analysis.}
+Given $A_\tau$, the marginal effect of an additional planning step factors (via the chain rule) into the dependence of the eigenvalue on control, the dependence of control on the cost, and the dependence of the cost on the horizon:
+\begin{align}
+    \Delta_\ell A_\tau = A_{\tau}(\ell+1) - A_{\tau}(\ell) \approx
+    \frac{dA_\tau}{d\hat{L}}\bigg|_{\hat{L}(\ell)}
+    \cdot
+    \frac{d\hat{L}}{dK}\bigg|_{K_\ell}
+    \cdot
+    \Delta_{\ell}\hat{F}(K_{\ell}).
+\end{align}
+Here we have defined $K_\ell = \hat{F}^{\ell-1}(\tilde{K})$ as a shorthand for the $\ell$-th approximate cost. These three factors can themselves be computed analytically:
+\begin{align}
+    \frac{dA_\tau}{d\hat{L}} = b\,S_\tau + b\,\hat{b}\,\hat{L}\sum_{i=1}^{\tau-1} i\, a^{\tau-1-i}\,\hat{\lambda}^{i-1}, \hspace{2em}
+    \frac{d\hat{L}}{dK} = \frac{-\hat{a}\hat{b}r}{(r + \hat{b}^2 K_\ell)^2},
+\end{align}
+\begin{align}
+    \Delta_{\ell}\hat{F}(K_{\ell}) = \hat{F}(K_\ell) - K_\ell &= K_\ell(\hat{a}\hat{\lambda} - 1) + q.
+\end{align}
+Each derivative is evaluated at its $\ell$ dependent arguments. 
+
+Intuitively, the Riccati residual $\Delta_{\ell}\hat{F}(K_{\ell})$ vanishes as $K_\ell$ approaches $\hat{K}^*$, so $\Delta_\ell A_\tau$ does too, regardless of model accuracy. More importantly, the eigenvalue-sensitivity to control factor grows with $\tau$ via the sum, making horizon choice dependent on replan frequency. Finally, as a consequence of the Riccati equation view of horizon extension, improvement is ultimately a function of the location of $\hat{K}^*$ relative to the true stability region.
+
+\paragraph{Replan Perturbation Analysis.} The analogous computation examining $\tau$ is a direct translation of known mismatch-free analysis, substituting the mismatched closed-loop eigenvalue and control:
+\begin{align}
+    \Delta_\tau A_\tau = (a - 1)\,A_\tau + b\,\hat{L}\,\hat{\lambda}^\tau,
+\end{align}
+Intuitively, $(a-1)A_\tau$ is the incremental uncontrolled growth introduced by an added open-loop step, and $b\hat{L}\hat{\lambda}^\tau$ is the partial correction contributed by the precomputed control planned for that step.
+
+\paragraph{Horizon Stability Threshold} Horizon thresholds are induced when $\hat{K}^*$, the fixed point of the model Riccati equation, lies past a stability boundary $K_s$ given by the true dynamics. The stability boundary $K_s$ is the solution to $|A_\tau| = |a + b\hat{L}(K)| = 1$ for $K$. By linearizing $\hat{F}$ around its fixed point, one can derive an estimate for the point at which $\ell$ destabilizes the eigenvalue:
+\begin{align}
+    \ell_s \approx 1 + \frac{1}{2\log|\hat{\lambda}^*|} \log \frac{|K_s - \hat{K}^*|}{|\tilde{K} - \hat{K}^*|}.
+\end{align}
+Destabilization occurs at a crossing-time of a geometric iteration, specifically, the rollout iterate at which the repeated reduction of the distance from $\hat{K}$ to $\hat{K}^*$ crosses $K_s$. The general form of such problems, determining the $n$ at which an n-th geometric iterate reaches a bound, is $n \propto \log(\text{distance}) / \log|\text{multiplier}|$.
+
+\paragraph{Replan Interval Stability Threshold.} Asymptotic analysis of $|A_\tau| = 1$ with model mismatch gives,
+\begin{align}
+    \tau_{\max} \approx \frac{1}{\log |a|}\, \log \frac{|a - \hat{\lambda}|}{|(a-\hat{a}) + (b - \hat{b})\tilde{L}|},
+\end{align}
+ The stability boundary, retaining the $\hat\lambda^\tau$ correction, is derived in Appendix~\ref{app:theory:thresholds}. This threshold has no analogue under correct dynamics, where the open-loop plan always predicts the future state exactly.
+
+\paragraph{Adaptive Algorithm.} The preceding results establish properties of an online controller. The joint formula characterizes $|A_\tau| = |x_{k+\tau}/x_k|$, which is directly observable. The perturbation analyses quantify $|A_\tau|$ changes with marginal $\ell$ or $\tau$ adjustments. The thresholds $\ell^*$ and $\tau_{\max}$ bound the stability region the controller must operate within.
+
+A simple and effective additive-increase, multiplicative-decrease (AIMD) control algorithm can therefore be developed to minimize cost given stability margin $|A_\tau| \leq \epsilon$, and can be analyzed in terms of preceding quantities. Each axis grows in its cost-favorable direction while the constraint holds and recovers multiplicatively when violated. Steady state performance and margin (overhead) follow from standard AIMD analysis applied per axis:
+\begin{align}
+    \bar{\tau} \approx \frac{1+c}{2} \tau_{\mathrm{crit}}, \qquad
+    \bar{\ell} \approx \frac{1+1/c}{2} \ell_{\mathrm{crit}}, \qquad
+    \frac{\text{overhead}}{\text{oracle}} = \begin{cases} 2/(1+c) & \text{on } \tau \\ (1 + 1/c)/(1 + c) & \text{on } \ell \end{cases}.
+\end{align}
+The AIMD update used here is a standard off-the-shelf scheme; the theoretical quantities above motivate the choice of signal and bounds but are not used to derive the update rule itself.Section~\ref{sec:adaptive} tests this construction empirically.
+
+\paragraph{Nonlinear System Predictions.} The scalar LQ analysis yields qualitative predictions for nonlinear tasks. (I) There exists a finite optimal horizon that decreases with mismatch; (II) there exists a maximum tolerable replanning interval that decreases with mismatch; and (III) prediction error provides an observable signal for adaptive replanning.
+
+The extent to which these predictions can be made quantitative depends on the system. For systems with a clear equilibrium, linearization yields $A, B$ matrices and the matrix Riccati operator can be iterated numerically: at each candidate $\ell$, one forms the closed-loop matrix under the misspecified gain and checks whether its spectral radius exceeds unity, giving a numerical $\ell^*$ and $\tau_{\max}$ for any mismatch level. When this analysis is not feasible, exact boundaries must be determined empirically, but the viable region should compress with mismatch. Sections~\ref{sec:empirical} and~\ref{sec:adaptive} validate these predictions.
+
+\section{Experimental Results}
+\subsection{Model mismatch compresses the viable \texorpdfstring{$(\ell, \tau)$}{(l, tau)} region}
+\label{sec:empirical}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig1_final.png}
+\caption{\textbf{Model mismatch shifts the viable operating region in the $(\ell, \tau)$ plane across all three environments.} Each row shows $(\ell, \tau)$ mean cost-per-second heatmaps for one environment; columns show increasing model mismatch from left (matched) to right. Darker colors are lower cost. The pink contour outlines the viable region, defined as cells where the per-seed physical-success rate is at least $0.9$ (state-based criterion; Appendix~\ref{app:viability}). Each cell averages $100$ episodes. \textbf{(A)}~Scalar LQR-MPC (gain mismatch $(\hat{a}, \hat{b})$ vs.\ true $(a{=}1.5, b{=}1.0)$): the analytic regime where Section~\ref{sec:theory} derives $\ell^*$ and $\tau_{\max}$ in closed form. \textbf{(B)}~Cartpole (pole-length mismatch). \textbf{(C)}~Walker (torso-mass mismatch): contact discontinuities sharpen the viability boundary; frequent replanning expands the stable region. \textbf{(D)}~Humanoid balance (gravity mismatch).}
+\label{fig:empirical}
+\end{figure}
+
+To empirically assess the impact of model mismatch on the stabilizing region of the $(\ell,\tau)$ plane, we evaluated predictive-sampling MPC algorithms \cite{howell2022predictive} 
+on a scalar LQR system and on Cartpole, Walker, and Humanoid in MuJoCo \cite{todorov2012mujoco} over a range of mispecified task parameters. For each task, we set the controller's model of a fundamental parameter to several incorrect values, using a multiplicative mismatch ratio $r$ (Table~\ref{tab:envs}). We then performed a grid-search sweep over $\ell$ and $\tau$ in the tasks, and estimated the expected cost as a measure of control quality and stability. Further setup details can be found in Appendix~\ref{app:experimental}.
+
+Across all three experiments we observed that model mismatch shrank the viable $(\ell, \tau)$ region, largely driven by a decline in the the replan interval bounds, and that specific, intermediate lookahead settings improved the ability of each model to tolerate lower replanning frequencies(Figure~\ref{fig:empirical}). Four robustness checks confirm this pattern: replacing the mean with the
+$90$th-percentile cost across episodes (Figure~\ref{fig:supp_p90}), plotting
+the full continuous physical-success-rate map (Figure~\ref{fig:supp_pofs}),
+and varying the body-pose threshold by $\pm 10\%$
+(Figure~\ref{fig:supp_thr}) all preserve the compression. The compression pattern is also robust to the hyperparameters of the spline-based predictive sampler: sweeping the number of samples $N$, the noise scale $\sigma$, whether a nominal model is included, and a mixed-noise schedule leaves the viable region qualitatively unchanged (Figure~\ref{fig:supp_rob_grid}). Lowest-cost outcomes were consistently achieved at the highest possible replanning frequencies. Nonetheless, reducing replanning intervals significantly below the time constant of the dynamics leads to marginal returns, as one would expect.
+
+This led to plateauing cost regions, in which an adaptive algorithm could meaningfully reduce computation without significant trade-off against cost. The distinct shapes of cost level-sets varied by task and mismatch ratio, typically shrinking as mismatch ratio increased, highlighting the task-dependency of the replanning and horizon parameters. Moreover, the decrease in the area of the cost-plateau is plausibly connected to the change in the closed-loop control eigenvalues, which increase under mismatched models, increasing the effective ratio of environment to control dynamics.
+
+This suggests that adaptive algorithms for minimizing computational overhead subject to cost constraints will encounter distinct, non-trivial optimization problems in an arbitrary task. Work characterizing when and why these cost level sets differ may significantly expedite the design and understanding of the approximate solutions from which biological systems warm-start adaptive control. 
+
+\begin{table}[t]
+\centering
+\caption{We consider four settings spanning a gradient of theoretical tractability. The first of these, scalar LQR-MPC admits closed-form predictions, whereas cartpole admits a quantitative prediction via linearization, and walker and humanoid test only the qualitative compression pattern.}
+\label{tab:envs}
+\begin{tabular}{llll}
+\toprule
+Environment & Mismatch axis & Ratios $r$ & Theoretical regime \\
+\midrule
+Scalar LQR-MPC & Gain $(\hat{a}, \hat{b})$ & see Fig.~\ref{fig:empirical}A & Closed-form Riccati \\
+Cartpole  & Pole length & $\{1.0,\, 1.5,\, 2.5,\, 3.0\}$ & LQ-linearizable around upright \\
+Walker    & Torso mass  & $\{1.0,\, 1.6,\, 2.0,\, 2.6\}$ & Contacts, periodic gait \\
+Humanoid  & Gravity     & $\{1.0,\, 1.2,\, 1.4,\, 1.6\}$ & 55D balance manifold \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+\subsection{Adaptive replanning tunes \texorpdfstring{$(\ell, \tau)$}{(l, tau)} to the viable region}
+\label{sec:adaptive}
+
+Choosing fixed values of $\ell$ and $\tau$ effectively requires strong prior knowledge of the environment and controller or experimentation. Worse, a fixed controller operating across dynamics regimes requires a very conservative, and therefore often unworkable, selection of parameters. Each of these problems is resolved via adaptive parameter selection, preferably working from informed and conservative priors. 
+
+Importantly, it is not {\em a priori} obvious what signal should be used to adapt $\ell$ and $\tau$, or whether these parameters should be treated distinctly by an adaptive controller. Both converge to determine the closed-loop eigenvalue in a controlled LQ system, and therefore, the control Lyapunov exponents in a trajectory regulation setting. Our theoretical work provides several levers for such a controller, specifically parameter sensitivities and local characterization of the joint eigenvalue, which we investigated empirically.
+
+In our first set of experiments, we simulated Cartpole, Walker, and Humanoid with varying mismatch ratios, comparing total compute time (horizon length $\times$ replan events) and task success against two fixed replanning-interval alternatives. The Fixed frequent baseline always replans ($\tau{=}1$) and serves as a performance ceiling. The Fixed matched-best baseline shares its initial $(\tau_{\rm init}, \ell_{\rm init})$ with the Adaptive controller, identified at the matched-dynamics white-star in Figure~\ref{fig:empirical}, isolating the contribution of adaptation from the choice of operating point. These simulations demonstrate that the adaptive algorithm performance tends towards that of the fixed, frequent replanning algorithm, at a reduction in cost.
+
+In the second set of experiments, we simulated the impact of mid-episode changes to the environmental dynamics. Per our theoretical results, fixed-parameter closed-loop control may be destabilized by these sorts of changes, and more broadly, implicit models encoded in value functions may become catastrophically misspecified as well. We sought to characterize the ability of our adaptive replanning algorithms to maintain performance in these settings by simulating Cartpole, Walker, and Humanoid, abruptly changing pole length, torso mass, and gravity mid episode. We observed that the adaptive algorithm recovered from these perturbations (Figure~\ref{fig:adaptive}, row C), by tightening the replanning interval and increasing lookahead (Figure-\ref{fig:supp_rh_midswitch}).
+
+\begin{figure}[t]
+\centering
+    \includegraphics[width=\textwidth]{figures/fig2_final.png}
+    \caption{\textbf{Adaptation tracks the always-replan ceiling at reduced compute.} Rows show success rate (\textbf{A}) and total planning cost (\textbf{B}) versus mismatch ratio $r$, and 1-second rolling cost rate over time at the post-switch factor (\textbf{C}; dotted vertical line marks the mid-episode switch step), with one column per environment. Frequent-recompute Fixed at $\tau{=}1$ (red) is the performance ceiling. Matched-best Fixed (orange) and Adaptive (blue) share the white-star $(\tau_{\rm init}, \ell_{\rm init})$ from Figure~\ref{fig:empirical}. Bands are $\pm 1$ standard error across $n{=}30$ episodes per condition for rows A and B and $n{=}20$ for row C.}
+    \label{fig:adaptive}
+\end{figure}
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Robust MPC.}
+The robustness of model predictive control to model error has long been studied in the control literature. Classical robust MPC methods handle uncertainty by optimizing against worst-case disturbances within a bounded uncertainty set \cite{mayne2005robust}, and tube-based approaches confine the state to a safe set around a nominal trajectory \cite{langson2004robust}. These methods assume the uncertainty set is known a priori and focus on guaranteeing constraint satisfaction rather than on how to allocate computational resources as a function of model quality. In contrast, we study how the planning parameters themselves should be adapted in response to the degree of misspecification.
+
+\paragraph{Theoretical foundations.}
+Our theoretical analysis builds on Bertsekas \cite{bertsekas2024mpc}, who shows that the on-line lookahead step in MPC and RL is a Newton step for solving the Bellman equation, with superlinear convergence guarantees. Bertsekas demonstrates that even approximate terminal cost functions yield near-optimal policies, and that the convergence region expands with longer lookahead --- but under the correct model. Closest in setting, Liu, Shi, and De Schutter \cite{liu2024stability} derive a sufficient \emph{lower} bound on the horizon for closed-loop stability of certainty-equivalent MPC under Frobenius-bounded model error, leveraging the DARE perturbation machinery of Mania, Tu, and Recht \cite{mania2019certainty}; we derive the complementary \emph{upper} bound past which more lookahead destabilizes the closed loop, and the same wrong-Riccati operator yields $\tau_{\max}$. Closest in mechanism, Asadi, Misra, and Littman \cite{asadi2018lipschitz} prove a Lipschitz-style compounding bound under which rollouts contract or blow up depending on a model-contraction modulus; we sharpen this into a closed-form $\ell^*$ tied to a coarse-grained spectral radius. In deep model-based RL, Janner et al.\ \cite{janner2019} prove a finite optimal rollout length under total-variation model error, but their bound is a smooth interior optimum from competing terms, where ours is a phase transition under structural mismatch.
+
+\paragraph{Learning the model versus allocating compute around it.}
+An alternative to tolerating model error is to correct it online. Dual control \cite{feldbaum1960dual} frames the problem as a tradeoff between acting optimally given the current model and taking actions that improve it; more recent work combines online system identification with MPC, updating model parameters during deployment \cite{aswani2013provably, hewing2020learning}. Model-based RL takes this further by learning the world model end-to-end, from early latent-space approaches \cite{ha2018recurrent} to recent systems spanning diverse domains \cite{hafner2023dreamerv3, schrittwieser2020muzero}. Recht \cite{recht2019tour} argues that even coarse models combined with receding-horizon control can outperform model-free methods, and proposes Coarse-ID Control as a framework for acting under bounded model uncertainty. He further identifies the tradeoff between learning the dynamics and learning the value function as needing characterization; we provide one in the fixed-misspecification setting, where neither is updated online. These approaches all ask how to improve the model. We instead ask how to best use whatever model is already available: the two strategies are not mutually exclusive, but we show that substantial performance gains are achievable through planning adaptation alone, without any model update.
+
+\paragraph{Adaptive rollout and replanning under uncertainty.}
+A separate line of work adapts the planning loop (rollout depth or replan timing) using uncertainty signals, without updating the model. Closest in conceptual content, Xiao et al.\ \cite{xiao2019combat} use a learned cumulative model-error TD signal to set a state-dependent rollout horizon. Closest in operation, Jutras-Dub{\'e} et al.\ \cite{jutrasdube2024adaptive} use Deep-Ensemble predictive uncertainty to vary the replanning interval in diffusion-MPC, replanning on roughly $10\%$ of timesteps. The closest precedent to our mid-episode perturbation setting is Lu et al.\ \cite{lu2020adaptive}, in which the authors adapt planning depth online for continual lifelong learning, contracting and expanding the horizon as task novelty varies, although this is driven by meta-learned novelty rather than prediction error. Similarly, Alla et al.\ \cite{alla2021time} drive an adaptive application horizon for PDE-constrained MPC from an {\em a-posteriori} residual error estimator, in the same spirit as our ODE step-size analogy. Takagi et al.\ \cite{takagi2025information} derive optimal intermittent control schedules from an information-theoretic criterion, providing a normative account of replan timing that complements our prediction-error signal. Recent deep MBRL also explores adaptive rollout depth via Bayesian or epistemic uncertainty \cite{jeong2023cbop, frauenknecht2025rollouts}, but with a different signal (uncertainty rather than prediction error) and a different target (rollout depth rather than replan interval). Our controller differs in four ways: (i) the trigger is a closed-loop divergence rate estimated from consecutive prediction errors with noise-floor subtraction and EWMA smoothing; (ii) we deliberately do not update the model online; (iii) the threshold derives from the same scalar-LQ analysis that yields $\ell^*$ and $\tau_{\max}$, rather than from a heuristic; (iv) the update is AIMD, with cost-favorable additive steps when the constraint holds and multiplicative recovery when it is violated.
+
+\paragraph{Adaptive computation and resource-rational planning.}
+The idea that intelligent systems should allocate computation according to task demands appears across disciplines. In cognitive science, resource-rational analysis formalizes the principle that agents should spend more computation when the expected benefit exceeds the cost \cite{lieder2020resource, griffiths2015rational}. In AI, Russell and Wefald \cite{russell1991right} frame this as meta-reasoning: deciding how much to deliberate before acting. In machine learning, adaptive computation mechanisms allow models to spend more processing on harder inputs \cite{graves2016adaptive}. LeCun \cite{lecun2022path} proposes that agents should switch between cheap reactive (Mode-1) and expensive deliberative (Mode-2) processing based on task demands. Our adaptive controller provides a concrete instantiation: prediction error drives a continuous switch that allocates replanning computation according to local model adequacy.
+
+
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph{Contributions.}
+We characterized predictive control under known model misspecification along two computational axes, planning depth $\ell$ and replanning interval $\tau$. In scalar LQ MPC, mismatch induces a finite optimal horizon $\ell^*$, a bounded maximum replanning interval $\tau_{\max}$, and a prediction-error recurrence whose growth rate provides an observable adaptation signal. All three thresholds tighten as mismatch grows. The viable $(\ell, \tau)$ region compresses with mismatch in cartpole (pole length), walker (torso mass), and humanoid balance (planner-model gravity), confirming the qualitative predictions outside the analytic regime. An adaptive controller that co-adjusts $(\ell, \tau)$ in response to the prediction-error signal matches the always-replan performance ceiling while using a fraction of the replan budget, both under static mismatch and mid-episode perturbations.
+
+\paragraph{Limitations and future directions.}
+\label{sec:limitations}
+Several limitations of our work relate to the current connections between the theoretical analysis and the practical implementation. The scalar-LQ analysis is qualitative for non-equilibrium tasks such as walker locomotion and humanoid balance, where contact and nonlinearity break the closed-form thresholds we derive, and more detailed, quantitative characterization of the stabilizing regions would be valuable. Moreover, our adaptive controller applies an off-the-shelf AIMD update to a divergence-rate signal derived from our perturbation analysis, rather than deriving the update law itself from theory. As such, further strengthening the theoretical connections to the controller would also be valuable. A promising way to achieve this goal may be linearizing around operating points, computing the local LQ approximation, and deriving sensitivities and threshold expectations based on the local approximations for use in determining $\ell$ and $\tau$. Finally, the current work focuses on the case of fixed model misspecification, and does not consider the complementary problem of online model refinement. The interaction between these two strategies for handling model error is an important direction for future work. Broader perturbation suites, varying impulse magnitude, direction, and timing, would also test the adaptation signal under richer non-stationarity.
+
+\paragraph{LLM Usage.}
+\label{sec:llm_use}
+LLMs were used in the course of this research for writing simulation code and documentation, as well as verifying mathematical analysis.
+
+\bibliographystyle{unsrtnat}
+\bibliography{references}
+
+\newpage
+\appendix
+
+\section{Theory}
+\label{app:theory}
+
+\paragraph{Notation.}
+Our notation here follows Section~\ref{sec:preliminaries}. Throughout, $a, b, q, r$ are the true scalar dynamics and cost weights, $(\hat a, \hat b)$ are the agent's model parameters, and $\tilde K$ is the agent's terminal-cost coefficient. Unless stated otherwise we take $a > 1$, $b \neq 0$, and $q, r > 0$. The Riccati operator under the true model,
+\begin{equation}
+F(K) = \frac{a^2 r K}{r + b^2 K} + q,
+\end{equation}
+has unique nonnegative fixed point $K^*$. The agent's gain function and predicted closed-loop eigenvalue are
+\begin{equation}
+\label{eq:app-Lhat}
+\hat L(K) \coloneqq -\frac{\hat a \hat b\, K}{r + \hat b^2\, K}, \qquad
+\hat\lambda(K) \coloneqq \hat a + \hat b\,\hat L(K) = \frac{\hat a\, r}{r + \hat b^2\, K},
+\end{equation}
+with shorthands $\tilde L \coloneqq \hat L(\tilde K)$, $\hat\lambda \coloneqq \hat\lambda(\tilde K)$, and $\lambda_{\rm true} \coloneqq a + b\,\tilde L$ for the true closed-loop eigenvalue under one-step replanning. The agent's misspecified Riccati operator and its fixed point are
+\begin{equation}
+\label{eq:app-Fhat}
+\hat F(K) \coloneqq \frac{\hat a^2 r K}{r + \hat b^2 K} + q, \qquad \hat F(\hat K^*) = \hat K^*,
+\end{equation}
+with $\hat K^* \neq K^*$ in general. By Bertsekas's Newton-step view of MPC \citep{bertsekas2024mpc}, $\ell$-step lookahead with terminal cost $\tilde K$ is equivalent to $\ell-1$ iterations of $F$ on $\tilde K$ followed by one Newton step on $K = F(K)$; under mismatch the agent's backward induction iterates $\hat F$ rather than $F$, so we write
+\begin{equation}
+\label{eq:app-Kell}
+K_\ell \coloneqq \hat F^{\ell-1}(\tilde K)
+\end{equation}
+for the effective terminal cost after $\ell-1$ inner steps, with $K_\ell \to \hat K^*$ as $\ell \to \infty$.
+
+Two cases govern what longer lookahead does to closed-loop stability under the \emph{true} dynamics. (i) $\hat K^*$ lies inside the stability region: longer lookahead is benign and yields only diminishing returns, with no finite optimal horizon. (ii) $\hat K^*$ lies outside the stability region: the iterates $K_\ell$ eventually cross the stability boundary and a finite optimal horizon $\ell^*$ exists. This second case underlies the threshold $\ell_s$ derived in Section~\ref{app:theory:thresholds}.
+
+\subsection{Closed-loop eigenvalue and stability boundaries}
+\label{app:theory:eigenvalue}
+
+\paragraph{Closed-loop eigenvalue under mismatch.}
+Under the agent's gain $\tilde L$ derived from $\tilde K$, the true system evolves as $x_{k+1} = (a + b\tilde L) x_k$, so the policy is stable iff $|\lambda_{\rm true}| < 1$. We expand $\lambda_{\rm true}$ in terms of $\tilde K$:
+\begin{align*}
+\lambda_{\rm true} &= a + b\,\tilde L && \text{(definition)} \\
+                   &= a + b \cdot \left(-\frac{\hat a \hat b\, \tilde K}{r + \hat b^2\, \tilde K}\right) && \text{(substitute \eqref{eq:app-Lhat})} \\
+                   &= a - \frac{\hat a \hat b b\,\tilde K}{r + \hat b^2\,\tilde K}.
+\end{align*}
+We summarize this as
+\begin{equation}
+\label{eq:app-lambda-true}
+\lambda_{\rm true} = a - \frac{\hat a \hat b b\,\tilde K}{r + \hat b^2\,\tilde K}.
+\end{equation}
+
+\paragraph{Lower stability boundary.}
+The lower boundary is the smallest $\tilde K$ for which $\lambda_{\rm true} = 1$. Setting \eqref{eq:app-lambda-true} equal to $1$ and solving:
+\begin{align*}
+a - \frac{\hat a \hat b b\,\tilde K}{r + \hat b^2\,\tilde K} &= 1 && \text{(boundary condition)} \\
+\frac{\hat a \hat b b\,\tilde K}{r + \hat b^2\,\tilde K} &= a - 1 && \text{(isolate fraction)} \\
+\hat a \hat b b\,\tilde K &= (a-1)(r + \hat b^2\,\tilde K) && \text{(cross-multiply)} \\
+\hat a \hat b b\,\tilde K - (a-1)\hat b^2\,\tilde K &= (a-1)\,r && \text{(collect $\tilde K$ terms)} \\
+\tilde K &= \frac{r(a-1)}{\hat a \hat b b - (a-1)\hat b^2} && \text{(divide).}
+\end{align*}
+Hence
+\begin{equation}
+\label{eq:app-Ks-lower}
+K_S \coloneqq \frac{r(a - 1)}{\hat a \hat b b - (a-1)\hat b^2},
+\end{equation}
+the minimum terminal cost for which one-step lookahead under the wrong model is still stable.
+
+\paragraph{Upper stability boundary.}
+The upper boundary is the largest $\tilde K$ for which $\lambda_{\rm true} = -1$. The same algebra with $1 \to -1$ gives
+\begin{align*}
+a - \frac{\hat a \hat b b\,\tilde K}{r + \hat b^2\,\tilde K} &= -1 \\
+\hat a \hat b b\,\tilde K &= (a+1)(r + \hat b^2\,\tilde K) \\
+\tilde K &= \frac{r(a+1)}{\hat a \hat b b - (a+1)\hat b^2},
+\end{align*}
+that is,
+\begin{equation}
+K_S^{\rm upper} = \frac{r(a + 1)}{\hat a \hat b b - (a+1)\hat b^2}.
+\end{equation}
+
+Under a correct model ($\hat a = a$, $\hat b = b$), \eqref{eq:app-lambda-true} simplifies to
+\begin{align*}
+\lambda_{\rm true}\big|_{\rm matched}
+   &= a - \frac{a b^2\,\tilde K}{r + b^2\,\tilde K} \\
+   &= \frac{a(r + b^2\,\tilde K) - a b^2\,\tilde K}{r + b^2\,\tilde K} \\
+   &= \frac{a r}{r + b^2\,\tilde K},
+\end{align*}
+which is positive for all $\tilde K \geq 0$ (since $a > 0$ in the regime under study). The upper boundary is therefore inactive: only the lower boundary constrains feasibility, and the stable region is the half-line $\tilde K > K_S$. Under mismatch the stable region in $\tilde K$ may become a bounded interval $[K_S, K_S^{\rm upper}]$. The main text refers to ``the'' stability boundary $K_s = K_S$; the upper boundary becomes load-bearing only when the agent severely under-estimates control authority ($\hat b \ll b$), a regime outside the experiments of Section~\ref{sec:empirical}.
+
+\subsection{Open-loop rollout: $S_\tau$ and the rollout error}
+\label{app:theory:rollout}
+
+\paragraph{Recurrence.}
+At replan time $k$, the agent's predicted trajectory is $\hat x_{k+j} = \hat\lambda^j x_k$, and the precomputed open-loop controls are
+\begin{equation}
+\label{eq:controls}
+u_{k+j} = \tilde L\,\hat x_{k+j} = \tilde L\,\hat\lambda^j\,x_k, \qquad j = 0, \ldots, \tau - 1.
+\end{equation}
+These depend only on $x_k$ and the agent's model, not on the true states actually visited. Substituting \eqref{eq:controls} into the true model dynamics $x_{k+j+1} = a x_{k+j} + b u_{k+j}$ gives
+\begin{equation}
+\label{eq:true-recursion}
+x_{k+j+1} = a\,x_{k+j} + b\,\tilde L\,\hat\lambda^j\,x_k,
+\end{equation}
+a first-order linear recurrence with geometric forcing $\hat\lambda^j$.
+
+\paragraph{Closed-form solution by induction.}
+\label{app:theory:Stau}
+Write $x_{k+j} = \phi_j x_k$. Then \eqref{eq:true-recursion} becomes
+\begin{equation}
+\phi_{j+1} = a\,\phi_j + b\,\tilde L\,\hat\lambda^j, \qquad \phi_0 = 1.
+\end{equation}
+We claim that for all $j \geq 0$,
+\begin{equation}
+\label{eq:phi-formula}
+\phi_j = a^j + b\,\tilde L\,\sum_{i=0}^{j-1} a^{j-1-i}\,\hat\lambda^i.
+\end{equation}
+
+\emph{Proof by induction on $j$.} The base case $j = 0$ holds since $\phi_0 = a^0 = 1$ and the empty sum is zero. Assume \eqref{eq:phi-formula} holds at index $j$. Then
+\begin{align*}
+\phi_{j+1} &= a\,\phi_j + b\,\tilde L\,\hat\lambda^j && \text{(recurrence)} \\
+           &= a\,\Bigl(a^j + b\,\tilde L\,\sum_{i=0}^{j-1} a^{j-1-i}\,\hat\lambda^i\Bigr) + b\,\tilde L\,\hat\lambda^j && \text{(inductive hypothesis)} \\
+           &= a^{j+1} + b\,\tilde L\,\sum_{i=0}^{j-1} a^{j-i}\,\hat\lambda^i + b\,\tilde L\,\hat\lambda^j && \text{(distribute $a$)} \\
+           &= a^{j+1} + b\,\tilde L\,\sum_{i=0}^{j} a^{j-i}\,\hat\lambda^i && \text{(absorb $\hat\lambda^j$ as the $i = j$ term),}
+\end{align*}
+which matches \eqref{eq:phi-formula} at index $j+1$. \hfill $\square$
+
+\paragraph{Closed form for $S_\tau$.}
+Define
+\begin{equation}
+\label{eq:S-tau-def}
+S_\tau \coloneqq \sum_{i=0}^{\tau-1} a^{\tau-1-i}\,\hat\lambda^i,
+\end{equation}
+so that $\phi_\tau = a^\tau + b\,\tilde L\,S_\tau$. Pulling out $a^{\tau-1}$ leaves a geometric sum with ratio $\hat\lambda/a$:
+\begin{align*}
+S_\tau &= a^{\tau-1}\sum_{i=0}^{\tau-1}\left(\frac{\hat\lambda}{a}\right)^i && \text{(factor $a^{\tau-1-i} = a^{\tau-1}(a^{-1})^i$)} \\
+       &= a^{\tau-1}\cdot\frac{1 - (\hat\lambda/a)^\tau}{1 - \hat\lambda/a} && \text{(geometric sum, ratio $\hat\lambda/a$)} \\
+       &= \frac{a^\tau - \hat\lambda^\tau}{a - \hat\lambda} && \text{(multiply numerator and denominator by $a$),}
+\end{align*}
+valid when $a \neq \hat\lambda$. Therefore
+\begin{equation}
+\label{eq:S-tau-closed}
+\boxed{S_\tau = \frac{a^\tau - \hat\lambda^\tau}{a - \hat\lambda}.}
+\end{equation}
+The degenerate case $a = \hat\lambda$ collapses each summand of \eqref{eq:S-tau-def} to $a^{\tau-1}$, giving $S_\tau = \tau a^{\tau-1}$.
+
+\paragraph{Rollout error.}
+\label{app:theory:err}
+The end-of-window rollout error is the discrepancy between the true and predicted state at the last step:
+\begin{equation}
+e_\tau \coloneqq x_{k+\tau} - \hat x_{k+\tau} = (\phi_\tau - \hat\lambda^\tau)\,x_k.
+\end{equation}
+Substitute $\phi_\tau = a^\tau + b\,\tilde L\,S_\tau$ and use $a^\tau - \hat\lambda^\tau = (a-\hat\lambda)\,S_\tau$ from \eqref{eq:S-tau-closed}:
+\begin{align*}
+\frac{e_\tau}{x_k} &= \phi_\tau - \hat\lambda^\tau \\
+                   &= (a^\tau - \hat\lambda^\tau) + b\,\tilde L\,S_\tau \\
+                   &= (a - \hat\lambda)\,S_\tau + b\,\tilde L\,S_\tau && \text{(use \eqref{eq:S-tau-closed})} \\
+                   &= \bigl[(a + b\,\tilde L) - \hat\lambda\bigr]\,S_\tau.
+\end{align*}
+Define the per-step eigenvalue mismatch
+\begin{equation}
+\label{eq:delta-def}
+\delta \coloneqq \lambda_{\rm true} - \hat\lambda = (a + b\,\tilde L) - \hat\lambda = (a - \hat a) + (b - \hat b)\,\tilde L.
+\end{equation}
+The relative rollout error is then
+\begin{equation}
+\label{eq:relative-error}
+\boxed{\frac{e_\tau}{x_k} = \delta \cdot S_\tau.}
+\end{equation}
+Note that $\delta$ depends only on the parameter mismatch and the gain $\tilde L$; it is \emph{independent of $\tau$}. Under a correct model, $\hat\lambda = \lambda_{\rm true}$, $\delta = 0$, and the rollout error vanishes. Under mismatch the per-step error $\delta$ accumulates over the open-loop window via $S_\tau$. The relative error $e_\tau / x_k$ is directly observable as the discrepancy between predicted and observed states at consecutive replan events.
+
+\subsection{Coarse-grained closed-loop dynamics}
+\label{app:theory:Atau}
+
+\paragraph{Eigenvalue $A_\tau$.}
+From $\phi_\tau = a^\tau + b\,\tilde L\,S_\tau$, the coarse-grained dynamics are $x_{k+\tau} = A_\tau x_k$ with
+\begin{equation}
+\label{eq:A-tau}
+\boxed{A_\tau \coloneqq a^\tau + b\,\tilde L\cdot S_\tau.}
+\end{equation}
+The first term is uncontrolled growth over $\tau$ steps; the second is the cumulative effect of the $\tau$ open-loop controls, with $S_\tau$ encoding both the propagation of each control under the true dynamics ($a^{\tau-1-i}$) and the predicted-trajectory schedule under which it was computed ($\hat\lambda^i$).
+
+Under a correct model ($\hat\lambda = \lambda_{\rm true}$) the formula collapses:
+\begin{align*}
+a - \hat\lambda &= a - (a + b\,\tilde L) = -b\,\tilde L && \text{(matched dynamics)} \\
+S_\tau &= \frac{a^\tau - \lambda_{\rm true}^\tau}{-b\,\tilde L} && \text{(plug into \eqref{eq:S-tau-closed})} \\
+A_\tau &= a^\tau + b\,\tilde L\cdot\frac{a^\tau - \lambda_{\rm true}^\tau}{-b\,\tilde L} = \lambda_{\rm true}^\tau && \text{(simplify).}
+\end{align*}
+Under mismatch this cancellation fails and $A_\tau$ generally differs from $\lambda_{\rm true}^\tau$, defining a maximum replan interval $\tau_{\max}$ beyond which $|A_\tau| \geq 1$ even when $|\lambda_{\rm true}| < 1$.
+
+\paragraph{Window cost $G_\tau$ and coarse Riccati operator $F_\tau$.}
+\label{app:theory:Ftau}
+Substitute $x_{k+j} = \phi_j x_k$ and $u_{k+j} = \tilde L\,\hat\lambda^j x_k$ into the stage cost $g(x, u) = q x^2 + r u^2$ and sum over the window:
+\begin{align*}
+\sum_{j=0}^{\tau-1} g(x_{k+j}, u_{k+j})
+   &= \sum_{j=0}^{\tau-1}\bigl(q\,\phi_j^2\,x_k^2 + r\,\tilde L^2\,\hat\lambda^{2j}\,x_k^2\bigr) \\
+   &= G_\tau\,x_k^2,
+\end{align*}
+where
+\begin{equation}
+\label{eq:G-tau}
+G_\tau \coloneqq \sum_{j=0}^{\tau-1}\bigl(q\,\phi_j^2 + r\,\tilde L^2\,\hat\lambda^{2j}\bigr).
+\end{equation}
+The accumulated per-window cost is therefore quadratic in $x_k$. Combined with linear coarse dynamics $x_{k+\tau} = A_\tau x_k$, this preserves LQ structure at the coarse scale: the infinite-horizon cost of indefinitely repeating the $\tau$-step open-loop policy is $K_\infty x_k^2$ where $K_\infty$ satisfies the coarse Bellman equation $K_\infty = G_\tau + A_\tau^2\,K_\infty$. Solving gives the coarse Riccati operator
+\begin{equation}
+\label{eq:F-tau}
+\boxed{F_\tau(\tilde K) \coloneqq \frac{G_\tau(\tilde K)}{1 - A_\tau(\tilde K)^2}}
+\end{equation}
+when $|A_\tau| < 1$. The fine-grained problem is recovered at $\tau = 1$: $A_1 = a + b\,\tilde L = \lambda_{\rm true}$ and $G_1 = q\,\phi_0^2 + r\,\tilde L^2 = q + r\,\tilde L^2$, so $F_1(\tilde K) = (q + r\tilde L^2)/(1 - \lambda_{\rm true}^2)$. This is the policy cost of indefinitely applying the agent's wrong-greedy gain $\tilde L = \hat L(\tilde K)$. Under matched dynamics $\tilde L$ is also the true greedy gain at $\tilde K$, so $F_1(\tilde K)$ then equals one Newton step on the true Riccati equation $K = F(K)$. Under mismatch the matched-Newton interpretation no longer holds: $F_1(\tilde K)$ is a Newton step on the agent's $\hat F$, evaluated under the true dynamics. Either way, $F_\tau$ has the same functional form as $F$ with $(A_\tau, G_\tau)$ replacing $(\lambda_{\rm true}, q + r\,\tilde L^2)$, so all fine-grained analyses (fixed points, Newton steps, value iterations, stability boundaries) apply directly at the coarse scale.
+
+\subsection{Joint eigenvalue and sensitivity analysis}
+\label{app:theory:joint}
+
+\paragraph{Joint eigenvalue $A_\tau(\ell)$.}
+Combining the wrong-Riccati lookahead with the coarse-grained reduction of Section~\ref{app:theory:Atau}, the agent reaches $K_\ell = \hat F^{\ell-1}(\tilde K)$ via \eqref{eq:app-Kell}. From this it computes
+\begin{equation}
+\label{eq:app-Lell}
+\hat L(\ell) \coloneqq -\frac{\hat a \hat b\,K_\ell}{r + \hat b^2 K_\ell}, \qquad
+\hat\lambda(\ell) \coloneqq \hat a + \hat b\,\hat L(\ell) = \frac{\hat a\,r}{r + \hat b^2 K_\ell}.
+\end{equation}
+The controls applied open-loop for $\tau$ steps are $u_{k+j} = \hat L(\ell)\,\hat\lambda(\ell)^j\,x_k$. Substituting $\tilde L \to \hat L(\ell)$ and $\hat\lambda \to \hat\lambda(\ell)$ in \eqref{eq:A-tau} and rewriting $S_\tau$ via \eqref{eq:S-tau-closed} yields the joint coarse-grained eigenvalue
+\begin{equation}
+\label{eq:app-A-joint}
+\boxed{A_\tau(\ell) = a^\tau + b\,\hat L(\ell) \cdot \frac{a^\tau - \hat\lambda(\ell)^\tau}{a - \hat\lambda(\ell)},}
+\end{equation}
+parameterized by the five MPC design quantities $(\hat a, \hat b, \tilde K, \ell, \tau)$. Three special cases recover earlier results: $\tau=1$ gives $S_1 = 1$ and $A_1(\ell) = a + b\,\hat L(\ell)$; $\ell=1$ gives $K_1 = \tilde K$, so $\hat L(1) = \tilde L$, $\hat\lambda(1) = \hat\lambda$, and $A_\tau(1)$ reduces to \eqref{eq:A-tau}; matched dynamics ($\hat a = a$, $\hat b = b$) collapse $A_\tau(\ell) = \hat\lambda(\ell)^\tau$ via the cancellation noted in Section~\ref{app:theory:Atau}.
+
+\paragraph{Riccati residual identity.}
+We need a closed form for $\hat F(K) - K$. Using $\hat\lambda(K) = \hat a r/(r + \hat b^2 K)$ from \eqref{eq:app-Lhat}, factor the first term of $\hat F$:
+\begin{align*}
+\frac{\hat a^2 r K}{r + \hat b^2 K}
+   &= \hat a\cdot\frac{\hat a r}{r + \hat b^2 K}\cdot K \\
+   &= \hat a\,\hat\lambda(K)\,K.
+\end{align*}
+Therefore
+\begin{align*}
+\hat F(K) - K &= \hat a\,\hat\lambda(K)\,K + q - K \\
+              &= K\bigl(\hat a\,\hat\lambda(K) - 1\bigr) + q,
+\end{align*}
+which we record as
+\begin{equation}
+\label{eq:app-residual}
+\boxed{\hat F(K) - K = K\bigl(\hat a\,\hat\lambda(K) - 1\bigr) + q.}
+\end{equation}
+At $K = \hat K^*$ the residual vanishes, giving $\hat a\,\hat\lambda^* = 1 - q/\hat K^*$.
+
+\paragraph{Local convergence rate of $\hat F$.}
+We compute $\hat F'(K)$ by the quotient rule applied to $\hat a^2 r K/(r + \hat b^2 K)$:
+\begin{align*}
+\hat F'(K) &= \frac{\hat a^2 r\,(r + \hat b^2 K) - \hat a^2 r K\cdot \hat b^2}{(r + \hat b^2 K)^2} \\
+           &= \frac{\hat a^2 r^2}{(r + \hat b^2 K)^2} \\
+           &= \left(\frac{\hat a r}{r + \hat b^2 K}\right)^2 = \hat\lambda(K)^2.
+\end{align*}
+In particular,
+\begin{equation}
+\label{eq:app-Fprime-fixed}
+\hat F'(\hat K^*) = (\hat\lambda^*)^2,
+\end{equation}
+where $\hat\lambda^* \coloneqq \hat\lambda(\hat K^*)$. Consequently iterates of $\hat F$ converge linearly to $\hat K^*$ at rate $|\hat\lambda^*|^2$ in a neighbourhood of the fixed point.
+
+\paragraph{Horizon sensitivity.}
+We compute $\Delta_\ell A_\tau \coloneqq A_\tau(\ell+1) - A_\tau(\ell)$ to first order in $K_{\ell+1} - K_\ell$. Treating $K_\ell$ as the only $\ell$-dependent quantity, the chain rule gives
+\begin{equation}
+\Delta_\ell A_\tau \approx (K_{\ell+1} - K_\ell)\cdot\frac{dA_\tau}{dK}\bigg|_{K_\ell},
+\end{equation}
+and the increment $K_{\ell+1} - K_\ell = \hat F(K_\ell) - K_\ell$ is the Riccati residual at $K_\ell$. To compute $dA_\tau/dK$, observe that $A_\tau$ depends on $K$ only through $\hat L$ and $\hat\lambda$, and that $\hat\lambda = \hat a + \hat b\,\hat L$ couples them: a change in $K$ induces a change in $\hat L$ and a corresponding change $\hat b\cdot d\hat L$ in $\hat\lambda$. The total derivative through $\hat L$ alone therefore captures both contributions, and
+\begin{equation}
+\label{eq:app-delta-ell-factor}
+\Delta_\ell A_\tau \approx \bigl[\hat F(K_\ell) - K_\ell\bigr]\cdot\frac{d\hat L}{dK}\bigg|_{K_\ell}\cdot\frac{dA_\tau}{d\hat L}\bigg|_{\hat L(\ell)}.
+\end{equation}
+This linearization is first-order accurate in $|K_{\ell+1} - K_\ell|$. As $\ell \to \infty$, $K_\ell \to \hat K^*$ and the residual $K_{\ell+1} - K_\ell \to 0$ at rate $(\hat\lambda^*)^2$ per iteration (equation~\ref{eq:app-Fprime-fixed}), so the approximation tightens with $\ell$; the local convergence rate of $\hat F$ controls how fast \eqref{eq:app-delta-ell-factor} becomes a good predictor, but does not change its first-order character.
+
+Each factor admits a closed form. Differentiating $\hat L(K) = -\hat a \hat b K/(r + \hat b^2 K)$ by the quotient rule:
+\begin{align*}
+\frac{d\hat L}{dK} &= \frac{-\hat a \hat b\,(r + \hat b^2 K) - (-\hat a \hat b K)\cdot \hat b^2}{(r + \hat b^2 K)^2} \\
+                   &= \frac{-\hat a \hat b\,r}{(r + \hat b^2 K)^2}.
+\end{align*}
+We record this as
+\begin{equation}
+\label{eq:app-dLdK}
+\frac{d\hat L}{dK} = \frac{-\hat a \hat b\,r}{(r + \hat b^2 K)^2},
+\end{equation}
+always negative (greater $K$ produces stronger feedback) and saturating to zero as $K \to \infty$.
+
+For $dA_\tau/d\hat L$, recall $A_\tau = a^\tau + b\,\hat L\,S_\tau$ where $S_\tau$ depends on $\hat\lambda = \hat a + \hat b\,\hat L$. Apply the product rule:
+\begin{equation}
+\frac{dA_\tau}{d\hat L} = b\,S_\tau + b\,\hat L\cdot\frac{dS_\tau}{d\hat L}.
+\end{equation}
+Compute $dS_\tau/d\hat L = (dS_\tau/d\hat\lambda)\cdot(d\hat\lambda/d\hat L) = \hat b\cdot dS_\tau/d\hat\lambda$. Differentiate \eqref{eq:S-tau-def} term by term, noting that the $i = 0$ term is constant in $\hat\lambda$ and drops out:
+\begin{equation}
+\frac{dS_\tau}{d\hat L} = \hat b\sum_{i=1}^{\tau-1} i\,a^{\tau-1-i}\,\hat\lambda^{i-1}.
+\end{equation}
+Substituting back,
+\begin{equation}
+\label{eq:app-dAdL}
+\frac{dA_\tau}{d\hat L} = b\,S_\tau + b\,\hat b\,\hat L\sum_{i=1}^{\tau-1} i\,a^{\tau-1-i}\,\hat\lambda^{i-1}.
+\end{equation}
+
+We verify at $\tau = 1$ and $\tau = 2$. At $\tau = 1$ the sum is empty, $S_1 = 1$, and $dA_1/d\hat L = b$, consistent with $A_1 = a + b\,\hat L$ being linear in $\hat L$. At $\tau = 2$, $S_2 = a + \hat\lambda$ and the sum has the single term $i = 1$:
+\begin{align*}
+\frac{dA_2}{d\hat L} &= b(a + \hat\lambda) + b\,\hat b\,\hat L\cdot 1\cdot a^0\,\hat\lambda^0 \\
+                     &= b(a + \hat\lambda + \hat b\,\hat L) \\
+                     &= b(a + \hat a + 2\hat b\,\hat L) && \text{(use $\hat\lambda = \hat a + \hat b\,\hat L$).}
+\end{align*}
+Direct expansion of $A_2 = a^2 + b\,\hat L(a + \hat\lambda) = a^2 + ab\,\hat L + b\,\hat a\,\hat L + b\,\hat b\,\hat L^2$ gives the same derivative.
+
+Substituting \eqref{eq:app-residual}, \eqref{eq:app-dLdK}, and \eqref{eq:app-dAdL} into \eqref{eq:app-delta-ell-factor},
+\begin{equation}
+\label{eq:app-delta-ell-full}
+\Delta_\ell A_\tau \approx \bigl[K_\ell(\hat a\,\hat\lambda - 1) + q\bigr]\cdot\frac{-\hat a\,\hat b\,r}{(r + \hat b^2 K_\ell)^2}\cdot\left[b\,S_\tau + b\,\hat b\,\hat L\sum_{i=1}^{\tau-1} i\,a^{\tau-1-i}\,\hat\lambda^{i-1}\right],
+\end{equation}
+all evaluated at the $\ell$-dependent arguments $K_\ell$, $\hat L = \hat L(K_\ell)$, $\hat\lambda = \hat\lambda(K_\ell)$, and $S_\tau = (a^\tau - \hat\lambda^\tau)/(a - \hat\lambda)$. The Riccati residual vanishes as $\ell \to \infty$ regardless of model accuracy, so horizon extension yields diminishing returns. The eigenvalue-sensitivity factor grows with $\tau$ via the explicit sum, so longer replan windows amplify the effect of any horizon adjustment.
+
+\paragraph{Replan sensitivity.}
+For the marginal effect of $\tau$ we obtain a closed form rather than a Taylor approximation. Separate the last term of the geometric sum:
+\begin{align*}
+S_{\tau+1} &= \sum_{i=0}^{\tau} a^{\tau-i}\,\hat\lambda^i \\
+           &= \sum_{i=0}^{\tau-1} a^{\tau-i}\,\hat\lambda^i + \hat\lambda^\tau \\
+           &= a\sum_{i=0}^{\tau-1} a^{\tau-1-i}\,\hat\lambda^i + \hat\lambda^\tau \\
+           &= a\,S_\tau + \hat\lambda^\tau.
+\end{align*}
+Substituting into the definition of $A_{\tau+1}$:
+\begin{align*}
+A_{\tau+1} &= a^{\tau+1} + b\,\hat L\,(a\,S_\tau + \hat\lambda^\tau) \\
+           &= a\,(a^\tau + b\,\hat L\,S_\tau) + b\,\hat L\,\hat\lambda^\tau \\
+           &= a\,A_\tau + b\,\hat L\,\hat\lambda^\tau.
+\end{align*}
+Hence
+\begin{equation}
+\label{eq:app-delta-tau}
+\boxed{\Delta_\tau A_\tau \coloneqq A_{\tau+1} - A_\tau = (a - 1)\,A_\tau + b\,\hat L\,\hat\lambda^\tau.}
+\end{equation}
+The first term $(a-1)A_\tau$ is the additional uncontrolled growth from one more open-loop step; the second is the corrective effect of the $(\tau+1)$-th precomputed control. Under correct dynamics ($\hat\lambda = \lambda_{\rm true}$, $A_\tau = \lambda_{\rm true}^\tau$), the cancellation $(a - 1) + b\,\tilde L = \lambda_{\rm true} - 1$ gives
+\begin{equation*}
+\Delta_\tau A_\tau\big|_{\rm matched} = (\lambda_{\rm true} - 1)\,\lambda_{\rm true}^\tau,
+\end{equation*}
+which is negative in the stable regime $|\lambda_{\rm true}| < 1$. Under mismatch the cancellation fails; if the agent under-corrects ($\hat L$ too small in magnitude relative to what the true model requires), $\Delta_\tau A_\tau$ can become positive and $|A_\tau|$ grows with $\tau$, giving a finite $\tau_{\max}$.
+
+\subsection{Threshold derivations: $\ell_s$ and $\tau_{\max}$}
+\label{app:theory:thresholds}
+
+\paragraph{Horizon stability threshold $\ell_s$.}
+We derive the smallest horizon at which $K_\ell = \hat F^{\ell-1}(\tilde K)$ crosses the true stability boundary $K_S$ from \eqref{eq:app-Ks-lower} on its way to $\hat K^*$. The derivation applies in Case~(ii) of the dichotomy at the start of this appendix: $\hat K^* > K_S$, so the wrong fixed point lies outside the true stability region (Case~(i), $\hat K^* \le K_S$, gives no finite $\ell_s$).
+
+By \eqref{eq:app-Fprime-fixed}, near $\hat K^*$ the iterates satisfy the linearized recursion $K_{\ell+1} - \hat K^* \approx (\hat\lambda^*)^2\,(K_\ell - \hat K^*)$. Iterating from $K_1 = \tilde K$:
+\begin{equation}
+|K_\ell - \hat K^*| \approx |\hat\lambda^*|^{2(\ell-1)}\,|\tilde K - \hat K^*|.
+\end{equation}
+Set this equal to the target distance $|K_S - \hat K^*|$ and solve for $\ell$:
+\begin{align*}
+|\hat\lambda^*|^{2(\ell - 1)}\,|\tilde K - \hat K^*| &= |K_S - \hat K^*| && \text{(crossing condition)} \\
+|\hat\lambda^*|^{2(\ell - 1)} &= \frac{|K_S - \hat K^*|}{|\tilde K - \hat K^*|} \\
+2(\ell - 1)\,\log|\hat\lambda^*| &= \log\frac{|K_S - \hat K^*|}{|\tilde K - \hat K^*|} && \text{(take log)} \\
+\ell &= 1 + \frac{1}{2\log|\hat\lambda^*|}\,\log\frac{|K_S - \hat K^*|}{|\tilde K - \hat K^*|} && \text{(solve).}
+\end{align*}
+Hence
+\begin{equation}
+\label{eq:app-ell-s}
+\boxed{\ell_s \approx 1 + \frac{1}{2\log|\hat\lambda^*|}\,\log\frac{|K_S - \hat K^*|}{|\tilde K - \hat K^*|},}
+\end{equation}
+where the factor of $2$ comes from $\hat F'(\hat K^*) = (\hat\lambda^*)^2$. Under Case~(ii) the iterates pass through $K_S$ on their way from $\tilde K$ to $\hat K^*$, so $|K_S - \hat K^*| < |\tilde K - \hat K^*|$ and the log-argument lies in $(0,1)$; combined with $|\hat\lambda^*| < 1$ (so $\log|\hat\lambda^*| < 0$), this gives $\ell_s > 1$.
+
+\emph{Regime of validity.} The geometric estimate is local: it is exact in the limit $\tilde K \to \hat K^*$ and first-order in the residual elsewhere. For initial guesses far from $\hat K^*$ (e.g.\ the canonical $\tilde K = 0$ used in Section~\ref{sec:theory}), the early iterates of $\hat F$ are not yet in the regime where $\hat F$ acts as multiplication by $(\hat\lambda^*)^2$; \eqref{eq:app-ell-s} systematically under- or over-estimates the true crossing iterate depending on the curvature of $\hat F$ along the segment $[\tilde K, \hat K^*]$. Numerical iteration of $\hat F$ should be preferred when high accuracy is required; \eqref{eq:app-ell-s} captures the scaling.
+
+\paragraph{Interval stability threshold $\tau_{\max}$.}
+We solve $|A_\tau(\ell)| = 1$ at fixed $\ell$. Two algebraic facts simplify the derivation. First, an alternative expression for $A_\tau$ in terms of $\delta$:
+\begin{align*}
+A_\tau &= a^\tau + b\,\hat L\,S_\tau \\
+       &= \hat\lambda^\tau + (a^\tau - \hat\lambda^\tau) + b\,\hat L\,S_\tau \\
+       &= \hat\lambda^\tau + (a - \hat\lambda)\,S_\tau + b\,\hat L\,S_\tau && \text{(use \eqref{eq:S-tau-closed})} \\
+       &= \hat\lambda^\tau + \bigl[(a - \hat\lambda) + b\,\hat L\bigr]\,S_\tau \\
+       &= \hat\lambda^\tau + \delta\,S_\tau && \text{(definition of $\delta$).}
+\end{align*}
+We record the identity
+\begin{equation}
+\label{eq:app-A-tau-identity}
+A_\tau = \hat\lambda^\tau + \delta\,S_\tau.
+\end{equation}
+Second, a constant we will use to absorb a cross-term:
+\begin{equation*}
+\delta - (a - \hat\lambda) = (a + b\,\hat L - \hat\lambda) - (a - \hat\lambda) = b\,\hat L.
+\end{equation*}
+
+\emph{Sign regime.} We solve $A_\tau = +1$, the relevant boundary when $a > 1$ and the unstable model pushes $A_\tau$ above $+1$ as $\tau$ grows. With stabilizing feedback $\hat L < 0$ and $\hat\lambda \in (0,1)$, this regime corresponds to $\delta > 0$ (i.e., $\lambda_{\rm true} > \hat\lambda$, the agent's prediction is too optimistic about the speed of decay). The opposite boundary $A_\tau = -1$ governs oscillatory over-correction and is treated by an analogous derivation with a sign change; we omit it.
+
+Substituting \eqref{eq:app-A-tau-identity} into the boundary condition:
+\begin{align*}
+\hat\lambda^\tau + \delta\,S_\tau &= 1 \\
+\delta\,S_\tau &= 1 - \hat\lambda^\tau.
+\end{align*}
+Multiply both sides by $a - \hat\lambda$ and use $(a - \hat\lambda)\,S_\tau = a^\tau - \hat\lambda^\tau$:
+\begin{align*}
+\delta\,(a^\tau - \hat\lambda^\tau) &= (1 - \hat\lambda^\tau)(a - \hat\lambda) \\
+\delta\,a^\tau - \delta\,\hat\lambda^\tau &= (a - \hat\lambda) - (a - \hat\lambda)\,\hat\lambda^\tau \\
+\delta\,a^\tau &= (a - \hat\lambda) + \bigl[\delta - (a - \hat\lambda)\bigr]\,\hat\lambda^\tau \\
+\delta\,a^\tau &= (a - \hat\lambda) + b\,\hat L\,\hat\lambda^\tau && \text{(use $\delta - (a-\hat\lambda) = b\,\hat L$).}
+\end{align*}
+Hence
+\begin{equation}
+\label{eq:app-tau-max-implicit}
+a^\tau\,\delta = (a - \hat\lambda) + b\,\hat L(\ell)\,\hat\lambda(\ell)^\tau,
+\end{equation}
+where $\delta = (a - \hat a) + (b - \hat b)\,\hat L(\ell)$ is independent of $\tau$. Solving for $a^\tau$ and taking the log of absolute values:
+\begin{align*}
+a^\tau &= \frac{(a - \hat\lambda) + b\,\hat L\,\hat\lambda^\tau}{\delta} \\
+\tau\,\log|a| &= \log\bigl|(a - \hat\lambda) + b\,\hat L\,\hat\lambda^\tau\bigr| - \log|\delta| \\
+\tau &= \frac{1}{\log|a|}\,\log\frac{\bigl|(a - \hat\lambda) + b\,\hat L\,\hat\lambda^\tau\bigr|}{|\delta|}.
+\end{align*}
+The exact implicit form is therefore
+\begin{equation}
+\label{eq:app-tau-max}
+\boxed{\tau_{\max} = \frac{1}{\log|a|}\,\log\frac{\bigl|(a - \hat\lambda) + b\,\hat L\,\hat\lambda^{\tau_{\max}}\bigr|}{|\delta|}.}
+\end{equation}
+The right-hand side contains $\hat\lambda^{\tau_{\max}}$, so \eqref{eq:app-tau-max} must be solved iteratively or numerically; one fixed-point iteration starting from the asymptotic seed $\tau_0 = \log(|a-\hat\lambda|/|\delta|)/\log|a|$ typically converges in 2--3 steps in the regime $|a| > 1 > |\hat\lambda|$.
+
+\emph{Asymptotic limit.} When $|\hat\lambda| \ll 1$ or $\tau_{\max}$ is large enough that $|b\,\hat L\,\hat\lambda^{\tau_{\max}}| \ll |a - \hat\lambda|$, the $\hat\lambda^{\tau_{\max}}$ term drops out and \eqref{eq:app-tau-max} reduces to
+\begin{equation}
+\label{eq:app-tau-max-asym}
+\tau_{\max} \approx \frac{1}{\log|a|}\,\log\frac{|a - \hat\lambda|}{|\delta|},
+\end{equation}
+as indicated in Section~\ref{sec:theory}. The asymptote captures the correct scaling but can substantially overestimate $\tau_{\max}$ in the high-mismatch regime where $\tau_{\max}$ is small.
+
+\section{Experimental Details}
+\label{app:experimental}
+
+Code to reproduce all experiments is available at
+\url{https://github.com/BadModelTemporary/neurips_2026}.\footnote{
+Anonymized for review; the de-anonymized repository will be released upon
+acceptance.}
+
+\subsection{Simulation infrastructure}
+\label{app:sim_infra}
+
+Episode durations are environment- and figure-specific. The Figure~\ref{fig:empirical} viable-region grid uses cartpole 400 steps at $\Delta t = 0.02\,\mathrm{s}$ (8\,s), walker 800 steps at $\Delta t = 0.01\,\mathrm{s}$ (8\,s), humanoid balance 300 steps at $\Delta t = 0.015\,\mathrm{s}$ (4.5\,s), with 100 episodes per cell. The Figure~\ref{fig:adaptive} cost-vs-mismatch and mid-switch sweeps use cartpole 400 steps (8\,s), walker 930 steps (9.3\,s), humanoid balance 1064 steps (${\approx}16$\,s), with 30 episodes per (condition, mismatch) for the cost-vs-mismatch row and 20 episodes per condition for the mid-switch row; the longer walker and humanoid durations match the cartpole's number of replan boundaries at the per-environment $R_\mathrm{init}$. The spline nominal is warm-started across replans via non-sliding resample, so the replanning interval $\tau$ affects planning quality through two channels: (i) open-loop divergence before the replan, the theoretical mechanism of Section~\ref{sec:theory}, and (ii) post-replan nominal drift from the executed state. The empirical $\tau_{\max}$ we report is therefore a conservative version of the theoretical bound. Control quality is reported as cost per second, the total episodic cost divided by the per-environment episode duration; because the cost function is environment-specific, heatmap colormaps are shared across mismatch columns within a row but never across rows.
+
+Experiments were run on an internal academic cluster of Intel Xeon nodes ($\geq 4$\,GB RAM/core), parallelised across up to 200 cores. Reproducing Figures~\ref{fig:empirical} and~\ref{fig:adaptive} consumes approximately 450 CPU-hours in total, dominated by the Figure~\ref{fig:empirical} viable-region grids ($\sim 56$, $220$, and $165$ CPU-hours for cartpole, walker, and humanoid balance respectively). At 200 cores no individual sweep exceeds 90 minutes wall time. Per-sweep estimates are reproduced by \texttt{scripts/estimate\_sweep\_times.py}. 
+
+\subsection{Stage costs and DMC deviations}
+\label{app:stage_costs}
+
+\paragraph{Cartpole.}
+The cost is adapted from DMC's \texttt{cartpole.swingup} \citep{tassa2018deepmind, tunyasuvunakool2020dm_control} \S B.3 but evaluated in the \texttt{cartpole.balance} upright-initialized regime: $\mathrm{reward} = \mathrm{upright} \times \mathrm{centered} \times \mathrm{small\_velocity}$, where $\mathrm{upright} = (\cos\theta + 1)/2$, $\mathrm{centered} = \mathrm{tolerance}(x,\, \mathrm{margin}{=}2)$, and $\mathrm{small\_velocity} = (1 + \mathrm{tolerance}(\dot\theta,\, \mathrm{margin}{=}5))/2$. The cost is built from a shared \texttt{tolerance}$(x,\, \mathrm{bounds},\, \mathrm{margin})$ primitive that returns $1$ when $x$ lies within \texttt{bounds} and decays smoothly (Gaussian by default) to a small positive value at \texttt{bounds} $\pm$ \texttt{margin}; the cost is $1 - \mathrm{reward}$, mapping the suite's $[0,1]$ reward into a $[0,1]$ cost that MPC minimizes.
+
+\paragraph{Walker.}
+$\mathrm{cost} = \tfrac{1}{2}\bigl(10\,(z_\mathrm{torso} - 1.2)^2 + 3\,(u_z - 1)^2 + 1\,(v_x - 1.5)^2 + 0.1\,\|u\|_2^2\bigr)$, where $z_\mathrm{torso}$ is torso height, $u_z$ is the $z$-component of the torso up-axis (equal to $1$ when upright), $v_x$ is centre-of-mass forward velocity, and $u$ is the control vector \cite{howell2022predictive}. The $(10, 3, 1, 0.1)$ weighting on height, orientation, forward-velocity, and control terms is shipped unmodified; residuals are read directly from MuJoCo (\texttt{torso\_position}, \texttt{torso\_zaxis}, and \texttt{torso\_subtreelinvel} analogues) rather than via sensor objects, which is exact, not approximate. The control term enters MPC scoring during rollout but drops at $t=0$ when no action has yet been applied, matching MJPC's post-reset evaluation.
+
+\paragraph{Humanoid balance.}
+The cost is the MJPC \texttt{stand} residual, summed over five terms (the current MJPC source uses five; \citealt{howell2022predictive} Appendix B documents six, but we follow the source). With $h_\mathrm{head}$ the head height, $s^z_i$ the four \texttt{sp} site heights, $h_\mathrm{goal} = 1.4\,\mathrm{m}$, $\mathbf{f}_\mathrm{xy}$ the average foot-site $xy$, $\mathbf{c}_\mathrm{xy}$ and $\dot{\mathbf{c}}_\mathrm{xy}$ the centre-of-mass position and velocity in $xy$, $\dot{q}[6{:}]$ the actuated joint velocities, and $u$ the control:
+\begin{align*}
+\mathrm{height}    &: w{=}100,\;  r = h_\mathrm{head} - 0.25\textstyle\sum_i s^z_i - h_\mathrm{goal} && (\text{smooth-abs}, p{=}0.1) \\
+\mathrm{balance}   &: w{=}50,\;\; r = \|\mathbf{f}_\mathrm{xy} - (\mathbf{c}_\mathrm{xy} + 0.2\,\dot{\mathbf{c}}_\mathrm{xy})\|_2 && (\text{smooth-abs}, p{=}0.1) \\
+\mathrm{CoM\;vel.} &: w{=}10,\;\; r = \dot{\mathbf{c}}_\mathrm{xy} && (\text{quadratic}) \\
+\mathrm{joint\;vel.} &: w{=}0.01,\; r = \dot{q}[6{:}] && (\text{quadratic}) \\
+\mathrm{control}   &: w{=}0.025, r = u && (\cosh,\; p{=}0.3)
+\end{align*}
+Total cost per step is $C = \sum_i w_i\, n_i(r_i)$. The MJPC walker and humanoid residual costs are unbounded above; their rows in Figure~\ref{fig:empirical} each use their own colormap range.
+
+\paragraph{DMC deviations and decision rule.}
+We adopt DMC's stage cost for the cartpole with a small number of documented deviations, all introduced for planner efficiency or gradient smoothness rather than to alter the underlying benchmark. We drop the \texttt{small\_control} factor (standard for state-only stage costs) and omit DMC's $(1 + \mathrm{centered})/2$ rescaling, so the centered factor falls to $0$ at the position boundary rather than saturating at $1/2$; this sharpens the cart-centering penalty without changing where the reward peaks. DMC \texttt{cartpole.*} uses a $10\,\mathrm{ms}$ control step ($100\,\mathrm{Hz}$); we use $20\,\mathrm{ms}$ ($50\,\mathrm{Hz}$, two simulation substeps per control step) so $\Delta t$ is constant across all three environments. The MPC decision rule is a hard argmin: the lowest-cost candidate wins outright, with no softmax weighting or temperature parameter \cite{howell2022predictive}. The stage cost $J$ is state-based only; no control-effort cross-term enters the selection. This is conservative: any benefit from lookahead cannot come from a tuned temperature or control-cost shaping.
+
+\subsection{Per-environment task details}
+\label{app:per_env}
+
+\subsubsection{Cartpole}
+
+\textbf{Task.}  Balance the cartpole --- an upright pole hinged to a sliding cart (4D state, 1D action).\footnote{Equivalent to Gym MuJoCo's \texttt{InvertedPendulum-v4}. The task is DMC's \texttt{cartpole.balance} (upright initialization); we retain the denser \texttt{cartpole.swingup} stage-cost shape because it provides a smoother MPC objective near the upright equilibrium than \texttt{balance}'s near-bang-bang reward.} The cost shape is the DMC \texttt{cartpole.swingup} formulation (Appendix~\ref{app:stage_costs}).
+
+\textbf{Mismatch.}  The planning model uses pole length $\hat{\ell} = \ell \cdot r$ with mismatch ratio $r$, while the true environment has pole length $\ell$. The Figure~\ref{fig:empirical} grid uses $r \in \{1.0,\, 1.5,\, 2.5,\, 3.0\}$; the Figure~\ref{fig:adaptive} cost-vs-mismatch sweep uses a denser $r \in \{1.0,\, 1.25,\, 1.5,\, 1.75,\, 2.0\}$. A longer planning-model pole has higher rotational inertia and a lower natural frequency, so MPC plans lazier corrective actions; when executed on the true, shorter pole these corrections arrive too late and the viability collapse appears at long horizons.
+
+\textbf{Initial state.}  Each episode starts from the upright equilibrium with the cart at the origin and a small pole-angle perturbation drawn from $\mathcal{U}(-0.1, 0.1)$\,rad; this perturbation is the sole source of across-episode variance.
+
+\textbf{Performance metric.}  Cost per step is $1 - \mathrm{upright} \times \mathrm{centered} \times \mathrm{small\_velocity} \in [0, 1]$; zero when the pole is upright, the cart is centred, and the pole velocity is small, approaching $1$ as any component fails (viability cliff).
+
+\textbf{Rationale.}  The linearized cartpole is an LQ system, so the Riccati analysis from Section~\ref{sec:theory} extends to quantitative predictions. Linearizing around the upright equilibrium gives $A, B \in \mathbb{R}^{4 \times 4}, \mathbb{R}^{4 \times 1}$, and pole-length mismatch perturbs specific entries. Iterating the matrix Riccati operator numerically yields $\ell^*(r)$ and $\tau_{\max}(r)$ for each mismatch ratio, overlaid on the empirical $(\ell, \tau)$ heatmap of the full nonlinear system.
+
+\subsubsection{Walker}
+
+\textbf{Task.}  A planar bipedal walker must run forward (21D state: 9D generalized position, 9D generalized velocity, 3 MJPC sensor slots for torso height, torso-upright axis, and centre-of-mass forward velocity; 6D motor action). The cost is the MJPC \texttt{walker} task residual (Appendix~\ref{app:stage_costs}), parametrized for the running arm with target forward speed $1.5\,\mathrm{m/s}$ and target torso height $1.2\,\mathrm{m}$. Loss of uprightness and stalled forward motion both penalize the cost sharply.
+
+\textbf{Mismatch.}  The planning model scales torso mass $\hat{m} = m \cdot r$ (heavier torso for $r > 1$). Mass mismatch causes the planning model to predict wrong accelerations from the same forces, leading to timing and balance errors in the walking gait. The Figure~\ref{fig:empirical} grid uses $r \in \{1.0,\, 1.6,\, 2.0,\, 2.6\}$; the Figure~\ref{fig:adaptive} cost-vs-mismatch sweep uses a denser $r \in \{1.0,\, 1.25,\, 1.5,\, 1.75,\, 2.0\}$.
+
+\textbf{Initial state.}  Each episode starts from the default standing pose of MJPC's \texttt{walker.xml} (torso at $1.3\,\mathrm{m}$, joints at zero); cross-episode variance comes from the proposal sampler only.
+
+\textbf{Performance metric.}  Cost per step is the walker residual (Appendix~\ref{app:stage_costs}); near zero when the torso clears $1.2\,\mathrm{m}$, stays upright, and moves forward at $1.5\,\mathrm{m/s}$, growing without bound as the walker falls or stalls.
+
+\textbf{Rationale.}  The walker has contact discontinuities, a periodic bipedal gait with no fixed-point equilibrium, and phase transitions across double-support, single-support, and flight; linearization around a single operating point is not meaningful. We make no quantitative predictions; this environment tests whether the qualitative pattern persists in a high-dimensional underactuated system with hard stability boundaries.
+
+\subsubsection{Humanoid balance}
+
+\textbf{Task.}  A full-body humanoid starts upright and must hold balance against gravity-induced perturbations of the planning model (55D state, 21D action). The cost is the MJPC \texttt{humanoid} task residual (Appendix~\ref{app:stage_costs}), penalising deviations from target head height, balance (capture point), centre-of-mass velocity, joint velocities, and control effort.
+
+\textbf{Mismatch.}  The planning model's gravity is scaled by ratio $r$ as $\hat{g} = g \cdot r$, while the true environment retains $g$. A larger $r$ means the planner over-predicts gravitational pull, so the controller commits to more aggressive corrective torques than reality calls for. The Figure~\ref{fig:empirical} grid uses $r \in \{1.0,\, 1.2,\, 1.4,\, 1.6\}$; the Figure~\ref{fig:adaptive} cost-vs-mismatch sweep uses a denser $r \in \{1.0,\, 1.1,\, 1.2,\, 1.3,\, 1.4\}$ (humanoid cliff sits below $r{\approx}1.5$).
+
+\textbf{Initial state.}  Each episode starts from the default upright pose of MJPC's \texttt{humanoid.xml}; cross-episode variance comes from the proposal sampler only.
+
+\textbf{Performance metric.}  Cost per step is the humanoid residual (5-term smooth-abs / quadratic / cosh combination; Appendix~\ref{app:stage_costs}); near zero when the humanoid holds the upright pose, growing without bound as balance degrades.
+
+\textbf{Rationale.}  The humanoid balance task is the highest-dimensional system in the suite. Linearization around a single operating point captures only a narrow neighbourhood of the balance manifold. We make no quantitative predictions; this environment tests whether the compression of the viable region with mismatch persists at 55D state and 21D action under planner-model gravity scaling, probing the generality of the qualitative prediction.
+
+\subsection{Adaptive controller hyperparameters}
+\label{app:adapt_hyper}
+
+The adaptive controller is \texttt{TheoryStepAdaptation}, an AIMD update on the joint $(\tau, \ell)$ pair triggered by an estimate of the closed-loop divergence rate. It instantiates the trigger and update rule discussed in Section~\ref{sec:theory}: tighten the constraint when the closed-loop is expanding faster than threshold $\varepsilon$, relax it cost-favorably otherwise.
+
+\paragraph{Divergence-rate estimator.}
+At each replan boundary $n$, let $E_n = \|x_n - \hat{x}_n\|_2$ be the end-of-window state prediction error. We maintain a rolling window of recent $E_n$ values and estimate a per-episode noise floor $\eta$ as their $5$th percentile. Floor-subtracted magnitudes $\tilde{E}_n = \sqrt{\max(E_n^2 - \eta^2, 0)}$ remove the noise contribution; the log-ratio $\log(\tilde{E}_n / \tilde{E}_{n-1})$ then estimates the closed-loop eigenvalue $\sigma$. We smooth this estimate with an EWMA of window size $w_\mathrm{ewma}$ ($\alpha = 2 / (w_\mathrm{ewma} + 1)$). When $\max(E_n, E_{n-1}) \le c_\mathrm{gate}\, \eta$, the signal is noise-dominated and we mark the step gated; the EWMA does not update.
+
+\paragraph{AIMD update.}
+After a warmup of $n_\mathrm{warmup}$ replans, we treat the constraint $\sigma \le \log \varepsilon$ as satisfied if the step is gated, $\sigma$ is undefined, or the smoothed estimate is below threshold. When satisfied, both adapted parameters take a small additive step in their cost-favorable direction: $\tau \leftarrow \tau + a$ and $\ell \leftarrow \ell - a$. When violated, the controller recovers multiplicatively: $\tau \leftarrow c_\mathrm{rec}\, \tau$ and $\ell \leftarrow \ell / c_\mathrm{rec}$. Continuous values are maintained internally, clipped to per-environment bounds, and rounded to the nearest integer before being passed to the planner.
+
+\begin{table}[ht]
+\centering
+\caption{\texttt{TheoryStepAdaptation} hyperparameters. The eigenvalue threshold $\varepsilon$, additive step $a$, recovery factor $c_\mathrm{rec}$, gating multiple $c_\mathrm{gate}$, and the smoothing and warmup windows are shared across environments. Only the per-environment clip bounds and initial values differ.}
+\label{tab:adapt_hyper}
+\begin{tabular}{lll}
+\toprule
+Parameter & Value & Role \\
+\midrule
+Eigenvalue threshold $\varepsilon$        & $0.95$ & Tightening trigger \\
+Additive step $a$                         & $0.1$  & Cost-favorable step per replan \\
+Recovery factor $c_\mathrm{rec}$          & $0.5$  & Multiplicative scale on violation \\
+Gating multiple $c_\mathrm{gate}$         & $2.0$  & Signal/noise threshold for $\sigma$ \\
+EWMA window $w_\mathrm{ewma}$             & $5$    & Smoothing window for $\log$-ratio \\
+Noise-floor window                        & $10$   & $E_n$ samples for $\eta$ \\
+Noise-floor percentile                    & $5$th  & Low percentile used as $\eta$ \\
+Warmup replans $n_\mathrm{warmup}$        & $10$   & Replans before first adaptation \\
+Cartpole bounds, $(\tau, \ell)$           & $[1, 3] \times [44, 94]$  & Init at $(3, 44)$ \\
+Walker bounds, $(\tau, \ell)$             & $[1, 7] \times [55, 100]$ & Init at $(7, 67)$ \\
+Humanoid balance bounds, $(\tau, \ell)$   & $[1, 8] \times [30, 85]$  & Init at $(8, 85)$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent The initial point $(\tau_\mathrm{init}, \ell_\mathrm{init})$ is the matched-dynamics ``white-star'' operating point in Figure~\ref{fig:empirical}: longest replan interval and shortest horizon at which the matched-cost minimum is attained. The bounds are tightened around this point so the adapter contracts under stress while remaining within the empirical viable region for the matched problem. The fixed-baseline conditions in Figure~\ref{fig:adaptive} share the same $(\tau_\mathrm{init}, \ell_\mathrm{init})$ as the adaptive controller, isolating the contribution of adaptation from the choice of operating point.
+
+\begin{algorithm}[ht]
+\caption{\texttt{TheoryStepAdaptation}: AIMD adaptation of $(\tau, \ell)$ via closed-loop divergence-rate estimation.}
+\label{alg:adapt_theory}
+\begin{algorithmic}[1]
+\STATE Initialize $\tau \leftarrow \tau_\mathrm{init}$, $\ell \leftarrow \ell_\mathrm{init}$, $E_\mathrm{prev} \leftarrow \perp$, $\sigma \leftarrow \perp$, $\eta \leftarrow \perp$, window $W \leftarrow [\,]$
+\FOR{each replan boundary $n = 1, 2, \ldots$}
+    \STATE $E_n \leftarrow \|x_n - \hat{x}_n\|_2$
+    \STATE Append $E_n$ to $W$; drop oldest if $|W|$ exceeds the noise-floor window
+    \IF{$|W|$ equals the noise-floor window}
+        \STATE $\eta \leftarrow \mathrm{percentile}_5(W)$
+    \ENDIF
+    \IF{$E_\mathrm{prev} \neq \perp$, $\eta \neq \perp$, and $\max(E_n, E_\mathrm{prev}) > c_\mathrm{gate}\, \eta$}
+        \STATE $\tilde{E}_n \leftarrow \sqrt{\max(E_n^2 - \eta^2, 0)}$;\; $\tilde{E}_\mathrm{prev} \leftarrow \sqrt{\max(E_\mathrm{prev}^2 - \eta^2, 0)}$
+        \STATE $r \leftarrow \log(\tilde{E}_n / \tilde{E}_\mathrm{prev})$
+        \STATE $\sigma \leftarrow \alpha\, r + (1 - \alpha)\, \sigma$ \quad (initialize on first sample)
+        \STATE $\mathrm{gated} \leftarrow \text{False}$
+    \ELSE
+        \STATE $\mathrm{gated} \leftarrow \text{True}$
+    \ENDIF
+    \IF{$n \ge n_\mathrm{warmup}$ \textbf{and} $\eta \neq \perp$}
+        \STATE constraint\_satisfied $\leftarrow$ $\mathrm{gated}$ \textbf{or} $\sigma = \perp$ \textbf{or} $\sigma \le \log \varepsilon$
+        \IF{constraint\_satisfied}
+            \STATE $\tau \leftarrow \tau + a$;\quad $\ell \leftarrow \ell - a$
+        \ELSE
+            \STATE $\tau \leftarrow c_\mathrm{rec}\, \tau$;\quad $\ell \leftarrow \ell / c_\mathrm{rec}$
+        \ENDIF
+        \STATE $\tau \leftarrow \mathrm{clip}(\tau, \tau_\mathrm{lo}, \tau_\mathrm{hi})$;\; $\ell \leftarrow \mathrm{clip}(\ell, \ell_\mathrm{lo}, \ell_\mathrm{hi})$
+        \STATE Pass $\lfloor \tau \rceil$ and $\lfloor \ell \rceil$ to the planner
+    \ENDIF
+    \STATE $E_\mathrm{prev} \leftarrow E_n$
+\ENDFOR
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Viable-region definition}
+\label{app:viability}
+
+The pink contour in Figure~\ref{fig:empirical} encloses cells whose per-seed physical-success rate is at least $0.9$, where physical success is a $K$-free, state-based criterion evaluated on the terminal portion of each episode. Each clause is checked against the per-state mean over the last $20$ simulation steps ($0.4\,\mathrm{s}$ for cartpole, $0.2\,\mathrm{s}$ for walker, $0.3\,\mathrm{s}$ for humanoid balance); we write $\langle \cdot \rangle$ for this mean. The clauses are environment-specific:
+
+\begin{itemize}
+\item \textbf{Cartpole.} The mean pole angle stays within $20\%$ of the failure angle, $\langle |\theta| \rangle \le 0.20 \times 0.5 = 0.10\,\mathrm{rad}$ (the failure angle $0.5\,\mathrm{rad} \approx 30^\circ$ is the simulator's tip-over cutoff). The supplement Figure~\ref{fig:supp_thr} sweeps this fraction at $10\%$, $20\%$ (default), and $30\%$.
+\item \textbf{Walker.} Mean torso height stays above $80\%$ of the natural standing height ($\langle z_\mathrm{torso} \rangle \ge 0.8 \times 1.30 = 1.04\,\mathrm{m}$) \emph{and} mean centre-of-mass forward velocity stays above $0.5\,\mathrm{m/s}$ (loss-of-locomotion guard).
+\item \textbf{Humanoid balance.} Mean head height stays above $80\%$ of the natural upright head height ($\langle h_\mathrm{head} \rangle \ge 0.8 \times 1.472 \approx 1.18\,\mathrm{m}$).
+\end{itemize}
+
+A seed succeeds iff every clause holds; a cell is viable iff at least $90\%$ of its seeds succeed. The criterion is independent of the cost-rate magnitude and therefore robust to per-environment cost-shape choices, which is the motivation for migrating from the cost-based $K$-multiple of matched-best rule used in earlier drafts. Because falls in these environments are essentially irrecoverable, the terminal-window criterion is in practice equivalent to ``the system remained safe throughout the episode''.
+
+\subsection{Supplementary figures}
+\label{app:supp_figs}
+
+\setcounter{figure}{0}
+\renewcommand{\thefigure}{S\arabic{figure}}
+\renewcommand{\theHfigure}{S\arabic{figure}}
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{figures/figS1.pdf}
+\caption{\textbf{90th-percentile cost rate.} Same layout as
+Figure~\ref{fig:empirical} with the per-cell mean cost replaced by the
+$90$th-percentile across episodes \citep{rajeswaran2017epopt}.
+Rows are environments (CartPole, Walker, Humanoid Balance).
+The red contour is the same physical-success contour as Figure~\ref{fig:empirical};
+the compression pattern persists under the worst-case cost summary.}
+\label{fig:supp_p90}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{figures/figS2.pdf}
+\caption{\textbf{Continuous physical-success rate.} Same layout as
+Figure~\ref{fig:empirical}, but the colormap is the per-cell
+physical-success probability $\in [0, 1]$ rather than mean cost.
+The $0.9$ level set of this map is the contour shown in
+Figure~\ref{fig:empirical}.}
+\label{fig:supp_pofs}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{figures/figS3.pdf}
+\caption{\textbf{Viable-region sensitivity to the body-pose threshold.}
+Highest-mismatch column per environment, with the body-pose clause swept
+at $10\%$ (tighter), $20\%$ (default), and $30\%$ (looser) deviation from
+the natural pose. Other clauses (e.g.\ walker forward velocity) are held
+at default. The red contour shifts smoothly across columns without
+qualitative reorganization, confirming robustness to the threshold choice.}
+\label{fig:supp_thr}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{figures/figS4.pdf}
+\caption{\textbf{Hyperparameter robustness of the stability region.}
+Same planning-horizon vs.\ replan-interval grid as Figure~\ref{fig:empirical},
+evaluated at the representative mismatch ratio per environment
+(CartPole $r=1.5$; Walker $r=1.6$; Humanoid Balance $r=1.2$).
+Columns show five hyperparameter conditions of the spline-based predictive sampler:fewer sampler ($N=10$), narrower noise ($\sigma=\tfrac{1}{2}\times$),
+wider noise ($\sigma=2\times$), no nominal model, and mixed-noise schedule
+($\sigma$-mix). The red contour is the same stability criterion as
+Figure~\ref{fig:empirical} (mean cost $\leq 4\times$ the matched-model best);
+the compression pattern persists across all five conditions.}
+\label{fig:supp_rob_grid}
+\end{figure}
+
+\clearpage
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{figures/figS5.pdf}
+\caption{\textbf{Adaptive controller trajectories.} Recompute interval $\tau(t)$ (top row) and planning horizon $\ell(t)$ (bottom row) under the adaptive controller, one column per environment (cartpole, walker, humanoid balance). Each panel overlays one line per mismatch ratio $r$ from the adaptive condition of Figure~\ref{fig:adaptive}, with bands at $\pm 2$ across-episode standard deviations. Across all three environments the adaptive controller contracts $\tau$ and expands $\ell$ in response to increasing mismatch.}
+\label{fig:supp_rh}
+\end{figure}
+
+\clearpage
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{figures/figS6.pdf}
+\caption{\textbf{Adaptive controller trajectories under mid-episode dynamics changes.} Recompute interval $\tau(t)$ (top row) and planning horizon $\ell(t)$ (bottom row), one column per environment (cartpole, walker, humanoid balance). Each panel overlays one line per condition (Fixed-frequent, Fixed-infrequent, Adaptive) from the corresponding mid-switch sweep used in Figure~\ref{fig:adaptive} row C, with bands at $\pm 2$ across-episode standard deviations. The dotted vertical line marks the switch step. The Fixed conditions hold $\tau$ and $\ell$ constant by construction; the Adaptive controller contracts $\tau$ and expands $\ell$ in response to the post-switch mismatch.}
+\label{fig:supp_rh_midswitch}
+\end{figure}
+
+
+\subsection{Assets and licenses}
+\label{app:assets}
+
+All third-party assets used in this work are open-source and are used in accordance with their respective licenses.
+
+\begin{table}[ht]
+\centering
+\caption{Third-party assets used in this work.}
+\label{tab:assets}
+\begin{tabular}{lll}
+\toprule
+Asset & License & Used for \\
+\midrule
+MuJoCo & Apache 2.0 & Physics simulation \\
+\texttt{dm\_control} & Apache 2.0 & Cartpole stage cost \\
+MJPC & Apache 2.0 & Walker, humanoid tasks; predictive sampling \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The cartpole stage cost is adapted from \texttt{dm\_control}'s \texttt{cartpole.swingup} task with the deviations documented in Appendix~\ref{app:stage_costs}. The walker and humanoid task residuals and MJCF model files are used as shipped with MJPC, with the planning-model parameter scalings described in Appendix~\ref{app:per_env}. The predictive-sampling MPC algorithm \citep{howell2022predictive} is reimplemented in this codebase from the published reference.
+
+\clearpage
+\section*{NeurIPS Paper Checklist}
+
+% %%% BEGIN INSTRUCTIONS %%%
+% The checklist is designed to encourage best practices for responsible machine learning research, addressing issues of reproducibility, transparency, research ethics, and societal impact. Do not remove the checklist: {\bf The papers not including the checklist will be desk rejected.} The checklist should follow the references and follow the (optional) supplemental material.  The checklist does NOT count towards the page limit. 
+
+% Please read the checklist guidelines carefully for information on how to answer these questions. For each question in the checklist:
+% \begin{itemize}
+%     \item You should answer \answerYes{}, \answerNo{}, or \answerNA{}.
+%     \item \answerNA{} means either that the question is Not Applicable for that particular paper or the relevant information is Not Available.
+%     \item Please provide a short (1--2 sentence) justification right after your answer (even for \answerNA). 
+%    % \item {\bf The papers not including the checklist will be desk rejected.}
+% \end{itemize}
+
+% {\bf The checklist answers are an integral part of your paper submission.} They are visible to the reviewers, area chairs, senior area chairs, and ethics reviewers. You will also be asked to include it (after eventual revisions) with the final version of your paper, and its final version will be published with the paper.
+
+% The reviewers of your paper will be asked to use the checklist as one of the factors in their evaluation. While \answerYes{} is generally preferable to \answerNo{}, it is perfectly acceptable to answer \answerNo{} provided a proper justification is given (e.g., error bars are not reported because it would be too computationally expensive'' or ``we were unable to find the license for the dataset we used''). In general, answering \answerNo{} or \answerNA{} is not grounds for rejection. While the questions are phrased in a binary way, we acknowledge that the true answer is often more nuanced, so please just use your best judgment and write a justification to elaborate. All supporting evidence can appear either in the main paper or the supplemental material, provided in appendix. If you answer \answerYes{} to a question, in the justification please point to the section(s) where related material for the question can be found.
+
+% IMPORTANT, please:
+% \begin{itemize}
+%     \item {\bf Delete this instruction block, but keep the section heading ``NeurIPS Paper Checklist"},
+%     \item  {\bf Keep the checklist subsection headings, questions/answers and guidelines below.}
+%     \item {\bf Do not modify the questions and only use the provided macros for your answers}.
+% \end{itemize} 
+ 
+
+%%% END INSTRUCTIONS %%%
+
+
+\begin{enumerate}
+
+\item {\bf Claims}
+    \item[] Question: Do the main claims made in the abstract and introduction accurately reflect the paper's contributions and scope?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: The claims made in the abstract and introduction accurately reflect the paper's contributions and scope.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer \answerNA{} means that the abstract and introduction do not include the claims made in the paper.
+        \item The abstract and/or introduction should clearly state the claims made, including the contributions made in the paper and important assumptions and limitations. A \answerNo{} or \answerNA{} answer to this question will not be perceived well by the reviewers. 
+        \item The claims made should match theoretical and experimental results, and reflect how much the results can be expected to generalize to other settings. 
+        \item It is fine to include aspirational goals as motivation as long as it is clear that these goals are not attained by the paper. 
+    \end{itemize}
+
+\item {\bf Limitations}
+    \item[] Question: Does the paper discuss the limitations of the work performed by the authors?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: See Section~\ref{sec:limitations}, where we discuss the limitations of the work and related future directions.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer \answerNA{} means that the paper has no limitation while the answer \answerNo{} means that the paper has limitations, but those are not discussed in the paper. 
+        \item The authors are encouraged to create a separate ``Limitations'' section in their paper.
+        \item The paper should point out any strong assumptions and how robust the results are to violations of these assumptions (e.g., independence assumptions, noiseless settings, model well-specification, asymptotic approximations only holding locally). The authors should reflect on how these assumptions might be violated in practice and what the implications would be.
+        \item The authors should reflect on the scope of the claims made, e.g., if the approach was only tested on a few datasets or with a few runs. In general, empirical results often depend on implicit assumptions, which should be articulated.
+        \item The authors should reflect on the factors that influence the performance of the approach. For example, a facial recognition algorithm may perform poorly when image resolution is low or images are taken in low lighting. Or a speech-to-text system might not be used reliably to provide closed captions for online lectures because it fails to handle technical jargon.
+        \item The authors should discuss the computational efficiency of the proposed algorithms and how they scale with dataset size.
+        \item If applicable, the authors should discuss possible limitations of their approach to address problems of privacy and fairness.
+        \item While the authors might fear that complete honesty about limitations might be used by reviewers as grounds for rejection, a worse outcome might be that reviewers discover limitations that aren't acknowledged in the paper. The authors should use their best judgment and recognize that individual actions in favor of transparency play an important role in developing norms that preserve the integrity of the community. Reviewers will be specifically instructed to not penalize honesty concerning limitations.
+    \end{itemize}
+
+\item {\bf Theory assumptions and proofs}
+    \item[] Question: For each theoretical result, does the paper provide the full set of assumptions and a complete (and correct) proof?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: We provide a full set of assumptions and devirivations for our theoretical claims in Appendix section~\ref{app:theory}
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer \answerNA{} means that the paper does not include theoretical results. 
+        \item All the theorems, formulas, and proofs in the paper should be numbered and cross-referenced.
+        \item All assumptions should be clearly stated or referenced in the statement of any theorems.
+        \item The proofs can either appear in the main paper or the supplemental material, but if they appear in the supplemental material, the authors are encouraged to provide a short proof sketch to provide intuition. 
+        \item Inversely, any informal proof provided in the core of the paper should be complemented by formal proofs provided in appendix or supplemental material.
+        \item Theorems and Lemmas that the proof relies upon should be properly referenced. 
+    \end{itemize}
+
+    \item {\bf Experimental result reproducibility}
+    \item[] Question: Does the paper fully disclose all the information needed to reproduce the main experimental results of the paper to the extent that it affects the main claims and/or conclusions of the paper (regardless of whether the code and data are provided or not)?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: Appendix~\ref{app:experimental} discloses the full experimental setup: per-environment task and mismatch axes (Appendix~\ref{app:per_env}), stage costs (Appendix~\ref{app:stage_costs}), adaptive controller hyperparameters (Appendix~\ref{app:adapt_hyper}), the viable-region criterion (Appendix~\ref{app:viability}), and the simulation infrastructure with episode counts and durations (Appendix~\ref{app:sim_infra}). The accompanying code reproduces the viable-region grids in Figure~\ref{fig:empirical} and the cost-vs-mismatch summary sweeps in Figure~\ref{fig:adaptive}.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer \answerNA{} means that the paper does not include experiments.
+        \item If the paper includes experiments, a \answerNo{} answer to this question will not be perceived well by the reviewers: Making the paper reproducible is important, regardless of whether the code and data are provided or not.
+        \item If the contribution is a dataset and\slash or model, the authors should describe the steps taken to make their results reproducible or verifiable. 
+        \item Depending on the contribution, reproducibility can be accomplished in various ways. For example, if the contribution is a novel architecture, describing the architecture fully might suffice, or if the contribution is a specific model and empirical evaluation, it may be necessary to either make it possible for others to replicate the model with the same dataset, or provide access to the model. In general. releasing code and data is often one good way to accomplish this, but reproducibility can also be provided via detailed instructions for how to replicate the results, access to a hosted model (e.g., in the case of a large language model), releasing of a model checkpoint, or other means that are appropriate to the research performed.
+        \item While NeurIPS does not require releasing code, the conference does require all submissions to provide some reasonable avenue for reproducibility, which may depend on the nature of the contribution. For example
+        \begin{enumerate}
+            \item If the contribution is primarily a new algorithm, the paper should make it clear how to reproduce that algorithm.
+            \item If the contribution is primarily a new model architecture, the paper should describe the architecture clearly and fully.
+            \item If the contribution is a new model (e.g., a large language model), then there should either be a way to access this model for reproducing the results or a way to reproduce the model (e.g., with an open-source dataset or instructions for how to construct the dataset).
+            \item We recognize that reproducibility may be tricky in some cases, in which case authors are welcome to describe the particular way they provide for reproducibility. In the case of closed-source models, it may be that access to the model is limited in some way (e.g., to registered users), but it should be possible for other researchers to have some path to reproducing or verifying the results.
+        \end{enumerate}
+    \end{itemize}
+
+
+\item {\bf Open access to data and code}
+    \item[] Question: Does the paper provide open access to the data and code, with sufficient instructions to faithfully reproduce the main experimental results, as described in supplemental material?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: We provide all of our code to regenerate our results, referenced in Appendix~\ref{app:experimental}.  We do not use any fixed datasets, and rely on simulators for experiments, as described in our methods.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer \answerNA{} means that paper does not include experiments requiring code.
+        \item Please see the NeurIPS code and data submission guidelines (\url{https://neurips.cc/public/guides/CodeSubmissionPolicy}) for more details.
+        \item While we encourage the release of code and data, we understand that this might not be possible, so \answerNo{} is an acceptable answer. Papers cannot be rejected simply for not including code, unless this is central to the contribution (e.g., for a new open-source benchmark).
+        \item The instructions should contain the exact command and environment needed to run to reproduce the results. See the NeurIPS code and data submission guidelines (\url{https://neurips.cc/public/guides/CodeSubmissionPolicy}) for more details.
+        \item The authors should provide instructions on data access and preparation, including how to access the raw data, preprocessed data, intermediate data, and generated data, etc.
+        \item The authors should provide scripts to reproduce all experimental results for the new proposed method and baselines. If only a subset of experiments are reproducible, they should state which ones are omitted from the script and why.
+        \item At submission time, to preserve anonymity, the authors should release anonymized versions (if applicable).
+        \item Providing as much information as possible in supplemental material (appended to the paper) is recommended, but including URLs to data and code is permitted.
+    \end{itemize}
+
+
+\item {\bf Experimental setting/details}
+    \item[] Question: Does the paper specify all the training and test details (e.g., data splits, hyperparameters, how they were chosen, type of optimizer) necessary to understand the results?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: We list all of our hyperparameters and simulation settings in Appendix~\ref{app:experimental}.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer \answerNA{} means that the paper does not include experiments.
+        \item The experimental setting should be presented in the core of the paper to a level of detail that is necessary to appreciate the results and make sense of them.
+        \item The full details can be provided either with the code, in appendix, or as supplemental material.
+    \end{itemize}
+
+\item {\bf Experiment statistical significance}
+    \item[] Question: Does the paper report error bars suitably and correctly defined or other appropriate information about the statistical significance of the experiments?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: Figure~\ref{fig:adaptive} reports $\pm 1$ standard error bands across $n{=}30$ episodes per condition, computed as binomial standard error for the success-rate row and sample standard error for the planning-cost row. We omit error bars from the parameter-sweep heatmaps in Figure~\ref{fig:empirical} and the supplement to avoid visual clutter; the supplement instead reports a continuous physical-success-rate map (Figure~\ref{fig:supp_pofs}) and a $90$th-percentile cost map (Figure~\ref{fig:supp_p90}) that summarize across-seed variability.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer \answerNA{} means that the paper does not include experiments.
+        \item The authors should answer \answerYes{} if the results are accompanied by error bars, confidence intervals, or statistical significance tests, at least for the experiments that support the main claims of the paper.
+        \item The factors of variability that the error bars are capturing should be clearly stated (for example, train/test split, initialization, random drawing of some parameter, or overall run with given experimental conditions).
+        \item The method for calculating the error bars should be explained (closed form formula, call to a library function, bootstrap, etc.)
+        \item The assumptions made should be given (e.g., Normally distributed errors).
+        \item It should be clear whether the error bar is the standard deviation or the standard error of the mean.
+        \item It is OK to report 1-sigma error bars, but one should state it. The authors should preferably report a 2-sigma error bar than state that they have a 96\% CI, if the hypothesis of Normality of errors is not verified.
+        \item For asymmetric distributions, the authors should be careful not to show in tables or figures symmetric error bars that would yield results that are out of range (e.g., negative error rates).
+        \item If error bars are reported in tables or plots, the authors should explain in the text how they were calculated and reference the corresponding figures or tables in the text.
+    \end{itemize}
+
+\item {\bf Experiments compute resources}
+    \item[] Question: For each experiment, does the paper provide sufficient information on the computer resources (type of compute workers, memory, time of execution) needed to reproduce the experiments?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: We provided details of our computation needs in Appendix~\ref{app:sim_infra}.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer \answerNA{} means that the paper does not include experiments.
+        \item The paper should indicate the type of compute workers CPU or GPU, internal cluster, or cloud provider, including relevant memory and storage.
+        \item The paper should provide the amount of compute required for each of the individual experimental runs as well as estimate the total compute. 
+        \item The paper should disclose whether the full research project required more compute than the experiments reported in the paper (e.g., preliminary or failed experiments that didn't make it into the paper). 
+    \end{itemize}
+    
+\item {\bf Code of ethics}
+    \item[] Question: Does the research conducted in the paper conform, in every respect, with the NeurIPS Code of Ethics \url{https://neurips.cc/public/EthicsGuidelines}?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: The research conducted here conforms to the NeurIPS code of ethics.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer \answerNA{} means that the authors have not reviewed the NeurIPS Code of Ethics.
+        \item If the authors answer \answerNo, they should explain the special circumstances that require a deviation from the Code of Ethics.
+        \item The authors should make sure to preserve anonymity (e.g., if there is a special consideration due to laws or regulations in their jurisdiction).
+    \end{itemize}
+
+
+\item {\bf Broader impacts}
+    \item[] Question: Does the paper discuss both potential positive societal impacts and negative societal impacts of the work performed?
+    \item[] Answer: \answerNA{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: The analysis and algorithms presented here have, in the author's best knowledge, no direct societal impacts. This work is an improvement over existing control algorithms, and does not, to our knowledge, enable new malicious technologies.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer \answerNA{} means that there is no societal impact of the work performed.
+        \item If the authors answer \answerNA{} or \answerNo, they should explain why their work has no societal impact or why the paper does not address societal impact.
+        \item Examples of negative societal impacts include potential malicious or unintended uses (e.g., disinformation, generating fake profiles, surveillance), fairness considerations (e.g., deployment of technologies that could make decisions that unfairly impact specific groups), privacy considerations, and security considerations.
+        \item The conference expects that many papers will be foundational research and not tied to particular applications, let alone deployments. However, if there is a direct path to any negative applications, the authors should point it out. For example, it is legitimate to point out that an improvement in the quality of generative models could be used to generate Deepfakes for disinformation. On the other hand, it is not needed to point out that a generic algorithm for optimizing neural networks could enable people to train models that generate Deepfakes faster.
+        \item The authors should consider possible harms that could arise when the technology is being used as intended and functioning correctly, harms that could arise when the technology is being used as intended but gives incorrect results, and harms following from (intentional or unintentional) misuse of the technology.
+        \item If there are negative societal impacts, the authors could also discuss possible mitigation strategies (e.g., gated release of models, providing defenses in addition to attacks, mechanisms for monitoring misuse, mechanisms to monitor how a system learns from feedback over time, improving the efficiency and accessibility of ML).
+    \end{itemize}
+    
+\item {\bf Safeguards}
+    \item[] Question: Does the paper describe safeguards that have been put in place for responsible release of data or models that have a high risk for misuse (e.g., pre-trained language models, image generators, or scraped datasets)?
+    \item[] Answer: \answerNA{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: We believe the model presented here poses little direct risk.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer \answerNA{} means that the paper poses no such risks.
+        \item Released models that have a high risk for misuse or dual-use should be released with necessary safeguards to allow for controlled use of the model, for example by requiring that users adhere to usage guidelines or restrictions to access the model or implementing safety filters. 
+        \item Datasets that have been scraped from the Internet could pose safety risks. The authors should describe how they avoided releasing unsafe images.
+        \item We recognize that providing effective safeguards is challenging, and many papers do not require this, but we encourage authors to take this into account and make a best faith effort.
+    \end{itemize}
+
+\item {\bf Licenses for existing assets}
+    \item[] Question: Are the creators or original owners of assets (e.g., code, data, models), used in the paper, properly credited and are the license and terms of use explicitly mentioned and properly respected?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: All third-party assets are cited in Appendix~\ref{app:assets},
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer \answerNA{} means that the paper does not use existing assets.
+        \item The authors should cite the original paper that produced the code package or dataset.
+        \item The authors should state which version of the asset is used and, if possible, include a URL.
+        \item The name of the license (e.g., CC-BY 4.0) should be included for each asset.
+        \item For scraped data from a particular source (e.g., website), the copyright and terms of service of that source should be provided.
+        \item If assets are released, the license, copyright information, and terms of use in the package should be provided. For popular datasets, \url{paperswithcode.com/datasets} has curated licenses for some datasets. Their licensing guide can help determine the license of a dataset.
+        \item For existing datasets that are re-packaged, both the original license and the license of the derived asset (if it has changed) should be provided.
+        \item If this information is not available online, the authors are encouraged to reach out to the asset's creators.
+    \end{itemize}
+
+\item {\bf New assets}
+    \item[] Question: Are new assets introduced in the paper well documented and is the documentation provided alongside the assets?
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: We have provided a link code to replicate our results in Appendix~\ref{app:experimental}. There are no other new assets introduced in the paper
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer \answerNA{} means that the paper does not release new assets.
+        \item Researchers should communicate the details of the dataset\slash code\slash model as part of their submissions via structured templates. This includes details about training, license, limitations, etc. 
+        \item The paper should discuss whether and how consent was obtained from people whose asset is used.
+        \item At submission time, remember to anonymize your assets (if applicable). You can either create an anonymized URL or include an anonymized zip file.
+    \end{itemize}
+
+\item {\bf Crowdsourcing and research with human subjects}
+    \item[] Question: For crowdsourcing experiments and research with human subjects, does the paper include the full text of instructions given to participants and screenshots, if applicable, as well as details about compensation (if any)? 
+    \item[] Answer: \answerNA{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: This paper does not involve crowdsourcing or human subject research.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer \answerNA{} means that the paper does not involve crowdsourcing nor research with human subjects.
+        \item Including this information in the supplemental material is fine, but if the main contribution of the paper involves human subjects, then as much detail as possible should be included in the main paper. 
+        \item According to the NeurIPS Code of Ethics, workers involved in data collection, curation, or other labor should be paid at least the minimum wage in the country of the data collector. 
+    \end{itemize}
+
+\item {\bf Institutional review board (IRB) approvals or equivalent for research with human subjects}
+    \item[] Question: Does the paper describe potential risks incurred by study participants, whether such risks were disclosed to the subjects, and whether Institutional Review Board (IRB) approvals (or an equivalent approval/review based on the requirements of your country or institution) were obtained?
+    \item[] Answer: \answerNA{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: No human subject research was performed for this work.
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer \answerNA{} means that the paper does not involve crowdsourcing nor research with human subjects.
+        \item Depending on the country in which research is conducted, IRB approval (or equivalent) may be required for any human subjects research. If you obtained IRB approval, you should clearly state this in the paper. 
+        \item We recognize that the procedures for this may vary significantly between institutions and locations, and we expect authors to adhere to the NeurIPS Code of Ethics and the guidelines for their institution. 
+        \item For initial submissions, do not include any information that would break anonymity (if applicable), such as the institution conducting the review.
+    \end{itemize}
+
+\item {\bf Declaration of LLM usage}
+    \item[] Question: Does the paper describe the usage of LLMs if it is an important, original, or non-standard component of the core methods in this research? Note that if the LLM is used only for writing, editing, or formatting purposes and does \emph{not} impact the core methodology, scientific rigor, or originality of the research, declaration is not required.
+    %this research? 
+    \item[] Answer: \answerYes{} % Replace by \answerYes{}, \answerNo{}, or \answerNA{}.
+    \item[] Justification: We have disclosed our LLM use in Section~\ref{sec:llm_use}
+    \item[] Guidelines:
+    \begin{itemize}
+        \item The answer \answerNA{} means that the core method development in this research does not involve LLMs as any important, original, or non-standard components.
+        \item Please refer to our LLM policy in the NeurIPS handbook for what should or should not be described.
+    \end{itemize}
+
+\end{enumerate}
+
+\end{document}

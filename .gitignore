@@ -1,0 +1,52 @@
+*__pycache__*
+*.pkl
+# All result pickles are gitignored.
+*.mp4
+.DS_Store
+
+# Cython build artifacts
+*.c
+*.so
+build/
+
+cluster/log/
+cluster/*/log/
+log/
+
+# Data directory: ignore generated outputs, keep docs
+data/figures/*
+!data/figures/.gitkeep
+data/plots/*
+!data/plots/.gitkeep
+data/tests_plots/*
+!data/tests_plots/.gitkeep
+data/tests_videos/*
+!data/tests_videos/.gitkeep
+simulations/results/*
+
+# Manuscript directory: track only manuscript.tex, neurips_2026.sty,
+# references.bib, and the figures/ placeholder. Build artifacts and
+# generated figure files are ignored.
+manuscript/*
+!manuscript/manuscript.tex
+!manuscript/neurips_2026.sty
+!manuscript/references.bib
+!manuscript/figures/
+manuscript/figures/*
+!manuscript/figures/.gitkeep
+
+# Local notes
+README_AK.md
+README_issue156.md
+!simulations/results/.gitkeep
+
+
+#Claude
+.claude
+CLAUDE.md
+
+# Keep dependency management clean
+uv.lock
+
+#intermediate files
+jit*
